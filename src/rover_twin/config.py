@@ -54,6 +54,19 @@ class Rover:
     # under nothing: a grid cell keeps its highest surface, so a table top and
     # a solid face read the same), and this far below is a drop it falls into.
     max_step_m: float = 0.12
+    # Where an on-the-spot turn pivots, in the rover's frame: metres forward
+    # and to the left of its centre, one for LEFT and one for RIGHT turns. A
+    # turn about a point off the centre moves the centre; route planning aims
+    # each turn and straight to allow for it, and the offline twin turns the
+    # same way. Measure them with ops/calibrate_turns.py; (0, 0) turns about
+    # the centre. What varies from turn to turn is not this: routes replan
+    # from where the rover really is after every corner.
+    turn_pivot_left_m: tuple[float, float] = (0.0, 0.0)
+    turn_pivot_right_m: tuple[float, float] = (0.0, 0.0)
+
+    def __post_init__(self) -> None:
+        if any(abs(v) > 0.5 for v in (*self.turn_pivot_left_m, *self.turn_pivot_right_m)):
+            raise ValueError("rover turn pivots must be within 0.5 m of the rover centre")
 
 
 @dataclass(frozen=True)

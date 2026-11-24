@@ -26,10 +26,12 @@ live pose still stops every command. While the mapper is connected but has
 not sent a live pose yet (a session just starting), the drive waits for one.
 
 With ``--to X Y [YAW_DEG]`` the twin plans the route (``POST /plan_route``):
-around obstacles, over known ground, rehearsed. Armed, the rover flies the
-route's first plan, then the twin plans again from the live pose, and so on
-until the rover is within the goal tolerance, so drift and a map that changed
-on the way are planned around rather than refused.
+around obstacles, over known ground, rehearsed. A route's plans end at its
+corners. Armed, the rover flies the route's first plan, then the twin plans
+again from the live pose, and so on until the rover is within the goal
+tolerance, so drift and a map that changed on the way are planned around
+rather than refused: a plan whose rest the twin refuses only because the
+rover has drifted off its goal is planned again from where the rover is.
 
 Each command flown is logged to ``--log`` (JSON lines): start and end pose,
 how long it really took, and how long the twin predicted.
@@ -67,6 +69,7 @@ class Outcome:
     completed: bool
     reason: str
     commands_done: int
+    failure_type: str | None = None      # the twin's, when it refused the rest of the plan
 
 
 class Driver:
@@ -85,7 +88,8 @@ class Driver:
                     check = self.twin.rehearse(start, commands[i:], goal)
                     if not check["approved"]:
                         return Outcome(False, f"command {i}: the twin refused the rest of the plan: "
-                                              f"{check.get('failure_type')}: {check['reason']}", i)
+                                              f"{check.get('failure_type')}: {check['reason']}", i,
+                                       check.get("failure_type"))
                     predicted_s = check["step_results"][0]["duration_s"]
                 status, end, seconds = self._fly(command, start)
                 self._record(i, command, start, end, status, seconds, predicted_s)
@@ -100,7 +104,9 @@ class Driver:
     def go_to(self, goal, max_plans: int = MAX_ROUTE_PLANS) -> Outcome:
         """Drive to ``goal``, (x, y) or (x, y, yaw_deg), on routes the twin
         plans: fly the first plan of a route from the live pose, then plan
-        again from where the rover is, until it is within the goal tolerance."""
+        again from where the rover is, until it is within the goal tolerance.
+        A plan the drift has taken off its goal (the twin: goal_not_reached,
+        nothing hit) is planned again from the live pose, not given up on."""
         tol_m, tol_deg = self.twin.rover["goal_tolerance"]
         done = 0
         for _ in range(max_plans):
@@ -118,8 +124,11 @@ class Driver:
             g = plan["goal"]
             outcome = self.run(plan["commands"], (g["x"], g["y"], g["yaw_deg"]))
             done += outcome.commands_done
+            if not outcome.completed and outcome.failure_type == "goal_not_reached":
+                print(f"drifted off the plan ({outcome.reason}); planning again from the live pose")
+                continue
             if not outcome.completed:
-                return Outcome(False, outcome.reason, done)
+                return Outcome(False, outcome.reason, done, outcome.failure_type)
         return Outcome(False, f"not within the goal tolerance after {max_plans} plans", done)
 
     def _fly(self, command: dict, start) -> tuple[str, tuple, float]:

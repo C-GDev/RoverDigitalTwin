@@ -111,7 +111,13 @@ class TwinClient:
                 d = c["distance"] / self.rover["distance_units_per_m"] * (1 if c["command"] == "FWD" else -1)
                 x, y = x + d * math.cos(math.radians(yaw)), y + d * math.sin(math.radians(yaw))
             elif c["command"] in ("LEFT", "RIGHT"):
-                yaw += c["distance"] if c["command"] == "LEFT" else -c["distance"]
+                turn = c["distance"] if c["command"] == "LEFT" else -c["distance"]
+                # the centre moves by (I - R(turn)) p for a turn about the rover's pivot p
+                px, py = self.rover.get("turn_pivot_m", {}).get(c["command"], (0.0, 0.0))
+                d, h = math.radians(turn), math.radians(yaw)
+                bx, by = (1 - math.cos(d)) * px + math.sin(d) * py, -math.sin(d) * px + (1 - math.cos(d)) * py
+                x, y = x + math.cos(h) * bx - math.sin(h) * by, y + math.sin(h) * bx + math.cos(h) * by
+                yaw += turn
         return x, y, (yaw + 180.0) % 360.0 - 180.0
 
     def _post(self, path: str, body: dict) -> dict:

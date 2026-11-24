@@ -8,9 +8,18 @@ known ground at every heading as validation requires, and is inside the lab
 bounds. A* finds the shortest 8-connected path over free cells; the path is
 then pulled straight wherever the line between two of its points stays free,
 so the rover turns only at the corners left. Each corner becomes a turn and
-the straight after it one or more drives of at most ``limits.max_distance``,
-split into plans of at most ``limits.max_commands`` that each end on a pose
-validation can check.
+the straight after it one or more drives of at most ``limits.max_distance``:
+one plan per straight (split at ``limits.max_commands``), ending on a pose
+validation can check, so the rover's real pose is planned from again at
+every corner.
+
+Turns on the spot move the rover's centre. The part that repeats, a pivot
+off the centre (``rover.turn_pivot_left_m``/``right_m``), is planned for:
+each turn is aimed so the moved centre drives straight at the next
+waypoint. The rest varies from turn to turn; the twin and ``ops.drive`` plan
+again from where each plan really ended, and a start the drift has left
+inside an obstacle's clearance (``route.clearance_m``, kept for it) leaves
+by the nearest free point.
 
 Free is conservative: turning anywhere needs the footprint's half diagonal
 (about 0.40 m) plus the clearance on every side, so a gap narrower than about
@@ -154,20 +163,27 @@ def plan(space: FreeSpace | None, cfg: Config, request: RouteRequest) -> Route:
     if space is None:
         return Route(False, "Nothing has been mapped yet", "unknown_not_ready")
     start, goal = request.start, (request.goal_x, request.goal_y)
-    blocked = space.blocked(start.x, start.y)
+    first = (start.x, start.y)                 # where the searched path begins
+    blocked = space.blocked(*first)
     if blocked:
-        return Route(False, f"Start ({start.x:.2f}, {start.y:.2f}) is {blocked}", "start_blocked")
+        # Drift can leave the rover a little inside an obstacle's clearance:
+        # that margin is there for it, so leave by the nearest free point.
+        first = _into_clearance(space, first, cfg.route.clearance_m)
+        if first is None:
+            return Route(False, f"Start ({start.x:.2f}, {start.y:.2f}) is {blocked}", "start_blocked")
     blocked = space.blocked(*goal)
     if blocked:
         return Route(False, f"Goal ({goal[0]:.2f}, {goal[1]:.2f}) is {blocked}", "goal_blocked")
-    s, g = space.cell(start.x, start.y), space.cell(*goal)
+    s, g = space.cell(*first), space.cell(*goal)
     cost, parent = _search(space.free, s, [g])
     if not math.isfinite(cost[g]):
         return Route(False, "No route: free ground does not connect the start to the goal "
                             f"with {space.reach_m:.2f} m to turn", "no_route")
-    waypoints = _straighten(space, _points(space, parent, s, g, (start.x, start.y), goal))
-    commands, turned = _commands(cfg, start, waypoints, request.goal_yaw_deg, speed)
-    plans = _plans(cfg, start, commands, request)
+    waypoints = _straighten(space, _points(space, parent, s, g, first, goal))
+    if first != (start.x, start.y):
+        waypoints = [(start.x, start.y)] + waypoints
+    legs, turned = _commands(cfg, start, waypoints, request.goal_yaw_deg, speed)
+    plans = _plans(cfg, legs, request)
     length = sum(math.dist(a, b) for a, b in zip(waypoints, waypoints[1:]))
     return Route(True, f"Route of {length:.2f} m with {len(waypoints) - 2} corners", None,
                  tuple(waypoints), tuple(plans), length, turned)
@@ -297,54 +313,135 @@ def _meet(p, a, b, q):
     return p[0] + t * d1[0], p[1] + t * d1[1]
 
 
+AIM_ITERATIONS = 6          # a turn's shift depends on the turn it serves: a few rounds settle it
+MIN_DRIVE_M = 0.03          # a shorter straight is not driven: finer than the rover places itself
+
+
+def turn_shift(rover, heading_deg: float, turn_deg: float) -> tuple[float, float]:
+    """How far (x, y) an on-the-spot turn of ``turn_deg`` (positive: LEFT)
+    from ``heading_deg`` moves the rover's centre: a turn about the
+    configured pivot ``p`` moves it by (I - R(turn)) p, in the rover's frame."""
+    px, py = rover.turn_pivot_left_m if turn_deg > 0 else rover.turn_pivot_right_m
+    if not turn_deg or (px == 0.0 and py == 0.0):
+        return 0.0, 0.0
+    d = math.radians(turn_deg)
+    c, s = math.cos(d), math.sin(d)
+    bx, by = (1.0 - c) * px + s * py, -s * px + (1.0 - c) * py
+    h = math.radians(heading_deg)
+    return math.cos(h) * bx - math.sin(h) * by, math.sin(h) * bx + math.cos(h) * by
+
+
+def _turn_parts(cfg: Config, x: float, y: float, heading: float, total: int):
+    """A turn of ``total`` whole degrees split into commands the controller
+    takes: (degrees, left?, x, y, heading) after each, the centre shifted as
+    the rover's turn pivot moves it."""
+    parts = math.ceil(abs(total) / cfg.limits.max_turn_deg) if total else 0
+    out = []
+    for k in range(parts):
+        deg = abs(total) // parts + (1 if k < abs(total) % parts else 0)
+        signed = math.copysign(deg, total)
+        dx, dy = turn_shift(cfg.rover, heading, signed)
+        x, y, heading = x + dx, y + dy, wrap_deg(heading + signed)
+        out.append((deg, total > 0, x, y, heading))
+    return out
+
+
+def _aim(cfg: Config, x: float, y: float, heading: float, target) -> float:
+    """The heading to turn to so that, from where that turn leaves the
+    centre, the rover drives straight at ``target``."""
+    h = _bearing((x, y), target)
+    for _ in range(AIM_ITERATIONS):
+        parts = _turn_parts(cfg, x, y, heading, round(wrap_deg(h - heading)))
+        ex, ey = (parts[-1][2], parts[-1][3]) if parts else (x, y)
+        if math.hypot(target[0] - ex, target[1] - ey) < 1e-6:
+            break
+        h = _bearing((ex, ey), target)
+    return h
+
+
 def _commands(cfg: Config, start: Pose2D, waypoints, goal_yaw: float | None, speed: int):
-    """Turn-then-drive commands through the waypoints, each with the nominal
-    pose it ends at. Headings are tracked as the rounded turns leave them, so
-    rounding never accumulates."""
+    """Turn-then-drive commands through the waypoints as legs, one per
+    straight: its turn, then its drives (the turn to the goal heading joins
+    the last), each command with the pose it is predicted to end at. Each
+    turn is aimed so the centre, moved by the turn pivot, drives straight at
+    the next waypoint, and the last straight stops short of the goal by what
+    the final turn will move it. Headings are tracked as the rounded turns
+    leave them, so rounding never accumulates."""
     units, lim = cfg.rover.distance_units_per_m, cfg.limits
     x, y, heading = start.x, start.y, start.yaw_deg
-    out, turned = [], 0.0
+    legs, turned = [], 0.0
 
-    def turn(to_deg: float) -> None:
-        nonlocal heading, turned
+    def turn(to_deg: float, out: list) -> None:
+        nonlocal x, y, heading, turned
         total = round(wrap_deg(to_deg - heading))
-        parts = math.ceil(abs(total) / lim.max_turn_deg) if total else 0
-        for k in range(parts):
-            deg = abs(total) // parts + (1 if k < abs(total) % parts else 0)
-            heading = wrap_deg(heading + math.copysign(deg, total))
-            out.append(({"command": "LEFT" if total > 0 else "RIGHT", "speed": speed, "distance": deg},
+        for deg, left, x, y, heading in _turn_parts(cfg, x, y, heading, total):
+            out.append(({"command": "LEFT" if left else "RIGHT", "speed": speed, "distance": deg},
                         Pose2D(x, y, heading)))
         turned += abs(total)
 
-    for wx, wy in waypoints[1:]:
-        total = round(math.hypot(wx - x, wy - y) * units)
-        if total == 0:
+    for k, w in enumerate(waypoints[1:]):
+        target = w
+        if goal_yaw is not None and k == len(waypoints) - 2:
+            for _ in range(AIM_ITERATIONS):       # stop where the final turn leaves the centre on the goal
+                h = _aim(cfg, x, y, heading, target)
+                dx, dy = turn_shift(cfg.rover, h, round(wrap_deg(goal_yaw - h)))
+                target = (w[0] - dx, w[1] - dy)
+        if math.hypot(target[0] - x, target[1] - y) < MIN_DRIVE_M:
             continue
-        turn(math.degrees(math.atan2(wy - y, wx - x)))
+        out: list = []
+        turn(_aim(cfg, x, y, heading, target), out)
+        total = round(math.hypot(target[0] - x, target[1] - y) * units)
         parts = math.ceil(total / lim.max_distance)
-        for k in range(parts):
-            d = total // parts + (1 if k < total % parts else 0)
+        for p in range(parts):
+            d = total // parts + (1 if p < total % parts else 0)
             x += d / units * math.cos(math.radians(heading))
             y += d / units * math.sin(math.radians(heading))
             out.append(({"command": "FWD", "speed": speed, "distance": d}, Pose2D(x, y, heading)))
+        legs.append(out)
     if goal_yaw is not None:
-        turn(goal_yaw)
-    return out, turned
+        out = []
+        turn(goal_yaw, out)
+        if legs:
+            legs[-1].extend(out)
+        elif out:
+            legs.append(out)
+    return legs, turned
 
 
-def _plans(cfg: Config, start: Pose2D, commands, request: RouteRequest) -> list[dict]:
-    """Commands in plans of at most limits.max_commands, each ending on its
-    nominal pose; the last ends on the requested goal."""
+def _plans(cfg: Config, legs, request: RouteRequest) -> list[dict]:
+    """One plan per leg (split further at limits.max_commands), each ending
+    on its predicted pose, so a corner is where a drive is planned again
+    from the rover's real pose; the last plan ends on the requested goal."""
     size = cfg.limits.max_commands
+    chunks = [leg[k:k + size] for leg in legs for k in range(0, len(leg), size)]
     plans = []
-    for k in range(0, len(commands), size):
-        chunk = commands[k:k + size]
+    for n, chunk in enumerate(chunks):
         end = chunk[-1][1]
-        if k + size >= len(commands):
+        if n == len(chunks) - 1:
             end = Pose2D(request.goal_x, request.goal_y,
                          end.yaw_deg if request.goal_yaw_deg is None else request.goal_yaw_deg)
         plans.append({"commands": [c for c, _ in chunk], "goal": _pose(end)})
     return plans
+
+
+def _into_clearance(space: FreeSpace, xy: tuple[float, float], within_m: float):
+    """The centre of the free cell nearest ``xy``, if ``xy`` is only inside
+    an obstacle's clearance (not on unseen ground) and a free cell is within
+    ``within_m``; else None."""
+    c = space.cell(*xy)
+    if c is None or int(space.why[c]) != OBSTACLE or within_m <= 0:
+        return None
+    r = math.ceil(within_m / space.cell_m) + 1
+    best, best_d = None, within_m
+    for i in range(max(0, c[0] - r), min(space.why.shape[0], c[0] + r + 1)):
+        for j in range(max(0, c[1] - r), min(space.why.shape[1], c[1] + r + 1)):
+            if space.why[i, j] != FREE:
+                continue
+            p = space.centre(i, j)
+            d = math.dist(p, xy)
+            if d <= best_d:
+                best, best_d = p, d
+    return best
 
 
 def _footprint(half_length: float, half_width: float, yaw_deg: float, cell: float) -> np.ndarray:

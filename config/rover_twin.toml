@@ -10,6 +10,11 @@ max_range_m = 5.0
 
 [rover]
 forward_axis = "-y"         # the RASSOR drives along its body -Y
+# Where on-the-spot turns pivot, metres [forward, left] of the rover centre;
+# measure with `python -m rover_twin.ops.calibrate_turns` (docs/operations.md,
+# Turn drift). The twin's rover turns about its centre to within scatter.
+turn_pivot_left_m = [0.0, 0.0]
+turn_pivot_right_m = [0.0, 0.0]
 
 [mount]
 # The iPhone sits in the clamp on top of the pan motor on the rover's second

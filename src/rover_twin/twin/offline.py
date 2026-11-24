@@ -31,13 +31,16 @@ EFFECTIVE_TRACK_M = 1.10
 
 
 class KinematicRover:
-    """Wheel speeds in, pose out, at the Newton rover's measured rates."""
+    """Wheel speeds in, pose out, at the Newton rover's measured rates. It
+    turns about ``rover.turn_pivot_left_m``/``right_m``, as route planning
+    expects the real rover to."""
 
     steps_per_second = STEPS_PER_SECOND
     ride_height_m = 0.0
 
     def __init__(self, cfg: config.Config) -> None:
         self._radius = cfg.rover.wheel_diameter_m / 2.0
+        self._pivots = cfg.rover.turn_pivot_left_m, cfg.rover.turn_pivot_right_m
         self._pose, self._wheels = Pose2D(cfg.start.x_m, cfg.start.y_m, cfg.start.yaw_deg), (0.0, 0.0)
 
     def step(self) -> None:
@@ -45,7 +48,11 @@ class KinematicRover:
         dt, p = 1.0 / self.steps_per_second, self._pose
         v, w = self._radius * (left + right) / 2.0, self._radius * (right - left) / EFFECTIVE_TRACK_M
         yaw = math.radians(p.yaw_deg)
-        self._pose = Pose2D(p.x + v * math.cos(yaw) * dt, p.y + v * math.sin(yaw) * dt,
+        # Turning about a pivot p (rover frame) moves the centre at w x (centre - p).
+        px, py = self._pivots[0] if w > 0 else self._pivots[1]
+        forward, left = v + w * py, -w * px
+        self._pose = Pose2D(p.x + (forward * math.cos(yaw) - left * math.sin(yaw)) * dt,
+                            p.y + (forward * math.sin(yaw) + left * math.cos(yaw)) * dt,
                             wrap_deg(p.yaw_deg + math.degrees(w * dt)))
 
     def pose(self) -> Pose2D:
