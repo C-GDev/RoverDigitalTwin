@@ -85,3 +85,58 @@ class Rover:
                 return str(json.loads(response.read()).get("status", ""))
         except (urllib.error.URLError, OSError, ValueError, AttributeError):
             return None
+
+
+# The camera pan stepper, on the wheel Arduino's spare (Z) driver and run by the
+# same controller: {"camera_action": {...}} on POST /, its angle on GET
+# /camera_position. The Arduino keeps the angle (positive = LEFT, counter-
+# clockwise from above) in EEPROM; it has no sensor, so a camera turned by hand
+# is wrong until the rover's SET_FORWARD.
+CAMERA_STEPS_PER_REV = 8600           # measured on the rover: 200 steps x 43:1
+CAMERA_DEG_PER_S = {1: 6.0, 2: 12.0, 3: 18.0}   # levels are 1, 2 and 3 RPM of the camera itself
+CAMERA_MAX_DEG = 360.0                # the controller's GOTO limit, either way from forward
+
+
+class Camera:
+    """The camera pan motor: it turns the camera without moving the rover."""
+
+    def __init__(self, ip: str, port: int = 5000, timeout_s: float = 2.0) -> None:
+        ip = ip.strip()
+        self._url = f"http://{ip}:{port}/"
+        self._timeout_s = timeout_s
+
+    def goto(self, angle_deg: float, level: int = 1) -> None:
+        """Turn to an angle from forward (positive = LEFT), at most a turn either way."""
+        if level not in CAMERA_DEG_PER_S:
+            raise ValueError("camera speed level is 1, 2 or 3")
+        if abs(angle_deg) > CAMERA_MAX_DEG:
+            raise ValueError(f"the camera turns at most {CAMERA_MAX_DEG:.0f} deg either way from forward")
+        self._send({"command": "GOTO", "speed": level, "angle": round(float(angle_deg), 2)})
+
+    def stop(self) -> None:
+        self._send({"command": "STOP"})
+
+    def position(self) -> dict:
+        """{"angle_deg", "steps", "moving", "age_s"} as the rover reports it."""
+        try:
+            with urllib.request.urlopen(self._url + "camera_position", timeout=min(self._timeout_s, 1.0)) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            raise RoverError(f"the rover has no camera position yet ({exc.code}): is the camera firmware loaded?") from exc
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise RoverError(f"camera position at {self._url} unreachable: {exc}") from exc
+
+    def _send(self, action: dict) -> None:
+        request = urllib.request.Request(self._url, json.dumps({"camera_action": action}).encode(),
+                                         {"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout_s) as response:
+                reply = response.read()
+        except (urllib.error.URLError, OSError) as exc:
+            raise RoverError(f"rover controller at {self._url} unreachable: {exc}") from exc
+        try:
+            status = json.loads(reply).get("status") if reply else None
+        except (ValueError, AttributeError):
+            status = None
+        if status not in (None, 200, "200"):
+            raise RoverError(f"rover controller refused camera {action}: {reply!r}")

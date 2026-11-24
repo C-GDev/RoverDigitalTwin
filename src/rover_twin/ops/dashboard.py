@@ -1,10 +1,10 @@
 """Operator dashboard: start the twin, watch the map, the rover, the phone's
-camera and the twin's view, and run a 360 scan or a drive, behind an arm switch. The scan's turns are flown on the
-live pose without the twin's rehearsal; a drive is rehearsed first.
+camera and the twin's view, and run a 360 scan or a drive, behind an arm switch. The scan turns the camera's
+pan motor a full turn while the rover stands still (``rover_twin.ops.camera_scan``); a drive is rehearsed first.
 
     scripts/dashboard.sh                # prints http://<workstation>:8090
 
-Motion goes through the drive tool (``rover_twin.ops.drive``): every command
+Drives go through the drive tool (``rover_twin.ops.drive``): every command
 is rehearsed on the live map first and stopped on the live pose, and while
 disarmed the plan is only rehearsed. The page loads disarmed. It listens on
 every interface for the lab network; set APP_USERNAME and APP_PASSWORD
@@ -27,17 +27,16 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
 
 from rover_twin import config
-from rover_twin.ops.rover import Rover, RoverError
+from rover_twin.ops.rover import Camera, Rover, RoverError
 
 REPO = Path(__file__).resolve().parents[3]
 STATIC = REPO / "dashboard"
 STATE = Path(os.environ.get("DASHBOARD_STATE_DIR", f"/tmp/rover_twin_dashboard-{os.getuid()}"))  # per account
 SPEED = 30                                   # the twin's command speed; the real rover's is --level
-SCAN = [{"command": "LEFT", "speed": SPEED, "distance": 45}] * 8    # a smooth-wheel 90 needs more than MAX_STEPS
 COMMANDS = ("FWD", "REV", "LEFT", "RIGHT")
 
 
@@ -129,19 +128,18 @@ class Dashboard:
         self.twin.start(["bash", str(REPO / "scripts" / "rover_twin.sh")])
 
     def start_motion(self, body: dict) -> None:
-        """A 360 scan or one command, rehearsed on the twin; flown if armed."""
-        rehearse = True
+        """A 360 scan (the camera turns, not the rover) or one command,
+        rehearsed on the twin; flown if armed."""
         if body.get("kind") == "scan":
-            self.start_phone_scan()
-            commands, rehearse = SCAN, False
-        else:
-            command, amount = body.get("command"), float(body.get("amount", 0))
-            if command not in COMMANDS or amount <= 0:
-                raise ValueError(f"a drive is one of {COMMANDS} with a positive amount")
-            units = self.cfg.rover.distance_units_per_m if command in ("FWD", "REV") else 1.0
-            commands = [{"command": command, "speed": SPEED, "distance": round(amount * units)}]
+            self.start_camera_scan(body)
+            return
+        command, amount = body.get("command"), float(body.get("amount", 0))
+        if command not in COMMANDS or amount <= 0:
+            raise ValueError(f"a drive is one of {COMMANDS} with a positive amount")
+        units = self.cfg.rover.distance_units_per_m if command in ("FWD", "REV") else 1.0
+        commands = [{"command": command, "speed": SPEED, "distance": round(amount * units)}]
         plan = STATE / "plan.json"
-        plan.write_text(json.dumps({"commands": commands, "rehearse": rehearse}))
+        plan.write_text(json.dumps({"commands": commands, "rehearse": True}))
         cmd = [sys.executable, "-m", "rover_twin.ops.drive", str(plan), "--twin", self.twin_url,
                "--log", str(REPO / "runs" / "drive_log.jsonl")]
         if body.get("arm"):
@@ -153,6 +151,41 @@ class Dashboard:
                 cmd += ["--rover-name", os.environ["ROVER_NAME"]]
         (REPO / "runs").mkdir(exist_ok=True)
         self.motion.start(cmd)
+
+    def start_camera_scan(self, body: dict) -> None:
+        """Start the phone scanning, then turn its camera a full turn once the
+        map anchors; disarmed, the camera does not turn."""
+        rover_ip = str(body.get("rover_ip") or "").strip()
+        if not rover_ip:
+            raise ValueError("the scan turns the rover's camera: it needs the rover's IP")
+        if self.motion.running():
+            raise RuntimeError("motion is already running")
+        self.start_phone_scan()
+        cmd = [sys.executable, "-m", "rover_twin.ops.camera_scan", "--twin", self.twin_url,
+               "--rover-ip", rover_ip, "--level", str(int(body.get("level", 1)))]
+        if body.get("arm"):
+            cmd.append("--arm")
+        self.motion.start(cmd)
+
+    def camera_position(self, rover_ip: str) -> tuple[int, dict]:
+        """The camera's pan angle from the rover, or why there is none."""
+        if not rover_ip:
+            return 400, {"error": "no rover IP"}
+        try:
+            return 200, Camera(rover_ip, timeout_s=1.0).position()
+        except RoverError as exc:
+            return 502, {"error": str(exc)}
+
+    def camera_forward(self, body: dict) -> None:
+        """Turn the camera back to forward, the short way round."""
+        rover_ip = str(body.get("rover_ip") or "").strip()
+        if not body.get("arm") or not rover_ip:
+            raise ValueError("turning the camera needs the arm switch on and the rover's IP")
+        self._idle("turning the camera")
+        try:
+            Camera(rover_ip).goto(0.0, int(body.get("level", 1)))
+        except RoverError as exc:
+            raise RuntimeError(str(exc)) from exc
 
     def start_phone_scan(self) -> None:
         """Tell the phone, through the mapper, to start scanning (harmless if it already is)."""
@@ -184,13 +217,15 @@ class Dashboard:
             raise RuntimeError(f"the mapper is not answering ({exc}): start the mapper and twin first") from exc
 
     def stop_motion(self, rover_ip: str) -> None:
-        """Stop the drive tool (it stops the rover itself) and send the rover
-        a STOP directly as well, in case the tool is not answering."""
+        """Stop the drive or scan tool (it stops the rover itself) and send
+        the wheels and the camera a STOP directly as well, in case the tool is
+        not answering."""
         if rover_ip:
-            try:
-                Rover(rover_ip, name=os.environ.get("ROVER_NAME", "")).stop()
-            except RoverError:
-                pass
+            for stop in (Rover(rover_ip, name=os.environ.get("ROVER_NAME", "")).stop, Camera(rover_ip).stop):
+                try:
+                    stop()
+                except RoverError:
+                    pass
         self.motion.stop()
 
 
@@ -211,6 +246,9 @@ def serve(dashboard: Dashboard, host: str, port: int) -> ThreadingHTTPServer:
                 self._send(*dashboard.twin_get("/map", 30.0), "application/json")
             elif path == "/api/camera":
                 self._send(*dashboard.image(f"http://127.0.0.1:{dashboard.cfg.phone.control_port}/camera.jpg"))
+            elif path == "/api/camera/pan":
+                query = parse_qs(urlparse(self.path).query)
+                self._json(*dashboard.camera_position(query.get("rover_ip", [""])[0].strip()))
             elif path == "/api/twin/view":
                 self._send(*dashboard.image(dashboard.twin_url + "/view.jpg"))
             else:
@@ -225,6 +263,7 @@ def serve(dashboard: Dashboard, host: str, port: int) -> ThreadingHTTPServer:
                 "/api/twin/stop": lambda: threading.Thread(target=dashboard.twin.stop, daemon=True).start(),
                 "/api/motion/start": lambda: dashboard.start_motion(body),
                 "/api/motion/stop": lambda: dashboard.stop_motion(str(body.get("rover_ip") or "").strip()),
+                "/api/camera/forward": lambda: dashboard.camera_forward(body),
                 "/api/map/clear": dashboard.clear_map,
                 "/api/tracking/reset": dashboard.reset_tracking,
             }
