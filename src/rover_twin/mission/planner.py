@@ -26,6 +26,7 @@ from rover_twin.mission.scheduler import ga, sa
 from rover_twin.mission.scheduler.calibration import load_calibration, rover_values
 from rover_twin.mission.scheduler.scheduler import schedule
 from rover_twin.mission.scheduler.scheduler_core import BASE_ID, START_ID, MissionError, parse_mission
+from rover_twin.mission.scheduler.simulator import REASON_NO_ROUTE
 from rover_twin.twin.route import RouteRequest, _integer, _number
 
 CALIBRATION = Path(__file__).parent / "scheduler" / "rover_calibration_preliminary_v2.json"
@@ -131,7 +132,7 @@ def plan_mission(request: MissionRequest, costs, route, at_base_m: float) -> dic
               if approved else f"leg {failed['from']} to {failed['to']}: {failed['reason']}")
     out = {"approved": approved, "reason": reason, "algorithm": result["algorithm"], "seed": request.seed,
            "order": result["completed_tasks"], "route": result["route"], "legs": legs, "refused_legs": refused,
-           "jobs": [{**j, "unreachable": blocked.get(j["id"])} for j in result["job_status"]]}
+           "jobs": [_explained({**j, "unreachable": blocked.get(j["id"])}, refused) for j in result["job_status"]]}
     for key in ("objective_kg", "total_time_min", "total_distance_m", "battery_remaining_wh", "energy_used_wh",
                 "sol_limit_min", "sol_time_remaining_min", "baseline_objective_kg", "improvement_kg", "events"):
         if key in result:
@@ -207,6 +208,17 @@ def _legs(request: MissionRequest, stops: list[str], where: dict, route, travel:
             continue
         pose = Pose2D(end["x"], end["y"], end["yaw_deg"])
     return legs, None
+
+
+def _explained(job: dict, refused: list[dict]) -> dict:
+    """A job the scheduler left out for want of a route, where the route was
+    there but the twin refused to rehearse a leg to or from it: say that."""
+    mine = [f for f in refused if job["id"] in (f["from"], f["to"])]
+    if not mine or REASON_NO_ROUTE not in job.get("reasons", []):
+        return job
+    why = "; ".join(f"{f['from']} to {f['to']} ({f['failure_type']}: {f['reason']})" for f in mine)
+    return {**job, "reasons": [f"the twin refused to rehearse its legs: {why}" if r == REASON_NO_ROUTE else r
+                               for r in job["reasons"]]}
 
 
 def _refused(failure: str, reason: str) -> dict:

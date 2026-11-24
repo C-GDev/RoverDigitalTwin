@@ -37,10 +37,16 @@ spent doing work at stops are outside this API.
   "distance_units_per_m": 23000.0, "speed_range": [1, 60],
   "max_distance_units": 30000, "max_turn_deg": 360, "max_commands": 12,
   "footprint_half_m": [0.26, 0.30], "max_step_m": 0.12,
-  "goal_tolerance": [0.15, 8.0]}}
+  "goal_tolerance": [0.15, 8.0],
+  "turn_pivot_m": {"LEFT": [0.0, 0.0], "RIGHT": [0.0, 0.0]}}}
 ```
 
 Footprint half sizes are along/across the heading; goal tolerance is metres/degrees.
+`turn_pivot_m` is where an on-the-spot turn pivots, metres forward and left
+of the rover centre: a turn by `a` moves the centre by `(I - R(a)) p` in the
+rover's frame. `TwinClient.nominal_end` (and so `rehearse` without a goal)
+allows for it; plans you write should too, or give no goal. See
+[operations](operations.md#turn-drift) for measuring it.
 
 ### `GET /map`
 
@@ -108,17 +114,31 @@ known ground at every heading, inside the lab bounds. That is the footprint's
 half diagonal (0.40 m) plus the clearance on every side, so gaps narrower
 than about 1 m are treated as closed. The shortest such path is cut to
 straight legs; each corner is a turn, each straight one or more `FWD` of at
-most `max_distance_units`, grouped into plans of at most `max_commands`. The
-twin then rehearses the plans in order, each from where the last ended.
+most `max_distance_units`. Each straight, with the turn before it, is one
+plan (split further at `max_commands`); the turn to the goal heading ends
+the last. Turns are aimed for the rover's `turn_pivot_m`, so the centre,
+moved by the turn, drives straight at the next corner.
+
+The twin then rehearses the route as `ops.drive` flies it: the first plan,
+then the rest planned again from where that plan really ended, until the
+rover is within the goal tolerance (at most 20 plans). A plan that ends off
+its goal without touching anything (`goal_not_reached`: turns on the spot
+wander) is planned on from, not refused; any other refusal is. A start the
+drift has left inside an obstacle's `clearance_m` (but no closer than the
+turning circle) leaves by the nearest free point instead of `start_blocked`.
+Drift is planned out only while one turn wanders less than the goal
+tolerance: the turn to the goal heading cannot be corrected after it, so a
+larger, repeatable drift must be calibrated into `turn_pivot_m`.
 
 | Field | Meaning |
 |---|---|
-| `approved`, `reason` | Route found and, when rehearsed, every plan approved |
+| `approved`, `reason` | Route found and, when rehearsed, flown to the goal without a refusal |
 | `rehearsed` | Whether the plans were rehearsed |
 | `waypoints` | Start, corners, goal: `{"x", "y"}` |
 | `length_m`, `turn_deg` | Route length and total turning, including to the goal heading |
-| `plans` | `{"commands": [...], "goal": {...}}` per plan, ready for `/validate_plan` or `ops.drive` |
+| `plans` | `{"commands": [...], "goal": {...}}` per plan, ready for `/validate_plan` or `ops.drive`: as planned, or when rehearsed, the plans rehearsed in order (each planned from where the one before ended) |
 | `rehearsals` | Per plan rehearsed: `approved`, `reason`, `duration_s`, `final_pose`, `min_clearance_m`, and on refusal `failure_type`, `failed_command_index` |
+| `replans` | How often the rest of the route was planned again from where a plan ended |
 | `failure_type`, `failed_plan_index` | On refusal; index is null when no route was found |
 
 Failure types, besides those of `/validate_plan` from a rehearsal:

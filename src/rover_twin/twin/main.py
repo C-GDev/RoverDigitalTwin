@@ -16,7 +16,9 @@ at once, never behind a job: the drive loop stops the real rover on it.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
+import math
 import queue
 import statistics
 import threading
@@ -26,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from rover_twin import config
+from rover_twin.frames import wrap_deg
 from rover_twin.link.client import LinkClient, Update
 from rover_twin.link.messages import LivePose
 from rover_twin.metrics.latency import Stopwatch
@@ -41,6 +44,7 @@ IDLE_S = 0.002      # between updates, wait this long for a job
 RENDER_HZ = 60.0    # the operator's view, drawn between physics steps (~9 ms a frame on the 5090)
 REHEARSAL_RENDER_HZ = 30.0   # and during a rehearsal, where every frame drawn slows the rollout
 POSE_HZ = 10.0      # the sim rover's pose, read for /observation
+MAX_ROUTE_PLANS = 20   # rehearsed for one route, planning again after each (as ops.drive flies it)
 
 
 class Twin:
@@ -154,35 +158,66 @@ class Twin:
             self.rover.follow(self.live.pose, self.live.z_m + self.rover.ride_height_m)
 
     def _route(self, request: route.RouteRequest) -> dict:
-        """Plan a route to the goal, then rehearse its plans one after another,
-        each from where the last one ended. docs/twin-api.md is the format."""
+        """Plan a route to the goal, then rehearse it as ops.drive flies it:
+        a plan, then the rest planned again from where that plan really
+        ended, until the goal. A plan that ends off its goal but touched
+        nothing (goal_not_reached: turns on the spot wander) is planned on
+        from, not refused. docs/twin-api.md is the format."""
         t0 = self.clock()
-        found = route.plan(route.free_space(self.map, self.cfg), self.cfg, request)
+        space = route.free_space(self.map, self.cfg)
+        found = route.plan(space, self.cfg, request)
         self.watch.took("route_planning", self.clock() - t0)
         out = {"approved": found.found, "reason": found.reason, "rehearsed": False,
                "waypoints": [{"x": round(x, 4), "y": round(y, 4)} for x, y in found.waypoints],
                "length_m": round(found.length_m, 3), "turn_deg": found.turn_deg,
-               "plans": list(found.plans), "rehearsals": []}
+               "plans": list(found.plans), "rehearsals": [], "replans": 0}
         if not found.found:
             out.update(failure_type=found.failure_type, failed_plan_index=None)
             return out
         if not request.rehearse:
             return out
-        start = request.start
-        for index, p in enumerate(found.plans):
+        start, todo, flown = request.start, list(found.plans), []
+        while todo:
+            p = todo[0]
             result = self._rehearse(Request.from_dict({"start_pose": _pose_dict(start), **p}))
             d = result.to_dict()
             out["rehearsals"].append({k: d[k] for k in ("approved", "reason", "failure_type", "failed_command_index",
                                                         "duration_s", "final_pose", "min_clearance_m") if k in d})
-            if not result.approved:
+            flown.append(p)
+            index = len(flown) - 1
+            if not result.approved and result.failure_type != "goal_not_reached":
                 out.update(approved=False, failure_type=result.failure_type, failed_plan_index=index,
                            reason=f"plan {index}: {result.reason}")
                 break
             start = result.final_pose
+            if (result.approved and len(todo) == 1) or self._arrived(start, request):
+                out["approved"] = True
+                break
+            if len(flown) >= MAX_ROUTE_PLANS:
+                out.update(approved=False, failure_type="goal_not_reached", failed_plan_index=index,
+                           reason=f"not within the goal tolerance after {len(flown)} plans: {result.reason}")
+                break
+            again = route.plan(space, self.cfg, dataclasses.replace(request, start=start))
+            if not again.found:
+                out.update(approved=False, failure_type=again.failure_type, failed_plan_index=index,
+                           reason=f"after plan {index}: {again.reason}")
+                break
+            todo = list(again.plans)
+            out["replans"] += 1
+        out["plans"] = flown
         out["rehearsed"] = True
         if out["approved"]:
-            out["reason"] = found.reason + ", rehearsed"
+            out["reason"] = found.reason + ", rehearsed" + (
+                f" (planned again {out['replans']} times from where a plan ended)" if out["replans"] else "")
         return out
+
+    def _arrived(self, pose, request: route.RouteRequest) -> bool:
+        """Within the goal tolerance of the route's goal, as ops.drive judges arrival."""
+        lim = self.cfg.limits
+        if math.hypot(pose.x - request.goal_x, pose.y - request.goal_y) > lim.goal_tolerance_m:
+            return False
+        return request.goal_yaw_deg is None or \
+            abs(wrap_deg(pose.yaw_deg - request.goal_yaw_deg)) <= lim.goal_tolerance_yaw_deg
 
     def plan_mission(self, request: planner.MissionRequest) -> tuple[int, dict]:
         """From an HTTP thread: the students' scheduler runs here, outside the
@@ -210,7 +245,8 @@ class Twin:
                 "max_commands": lim.max_commands, "footprint_half_m": [rc.footprint_half_length_m,
                                                                         rc.footprint_half_width_m],
                 "max_step_m": rc.max_step_m,
-                "goal_tolerance": [lim.goal_tolerance_m, lim.goal_tolerance_yaw_deg]}
+                "goal_tolerance": [lim.goal_tolerance_m, lim.goal_tolerance_yaw_deg],
+                "turn_pivot_m": {"LEFT": list(rc.turn_pivot_left_m), "RIGHT": list(rc.turn_pivot_right_m)}}
 
     def observation(self) -> dict:
         """From any thread: it reads only what the loop replaces whole."""

@@ -100,6 +100,35 @@ hardware trial, have someone at the hardware stop, confirm the controller's
 0.25 m drive (`FWD`, speed 30, distance 5750) and a 90° turn. Keep the logs.
 Real speed levels 2/3 and the rover's climbable step height still need measuring.
 
+## Turn drift
+
+Turning on the spot moves the rover's centre (5-11 cm a turn seen in the
+twin). Routes end a plan at every corner and plan again from where the
+rover really is, so drift does not add up along a route; what repeats from
+turn to turn is planned for, once measured, as a pivot in `[rover]`.
+
+1. Check the phone mount first. The live pose is the phone's carried to the
+   rover centre by `[mount] translation_m`; an error there makes a perfect
+   turn look like drift. With the phone in Team 1's clamp, re-measure the
+   floor's distance below the camera from a recording.
+2. With room to turn and someone at the hardware stop, start the twin and
+   the scan, then:
+
+   ```bash
+   .venv/bin/python -m rover_twin.ops.calibrate_turns --arm --rover-ip 192.168.0.157 --repeats 2
+   ```
+
+   It turns LEFT and RIGHT 90, 180 and 45 degrees (rehearsed first), fits a
+   pivot for each direction, and says whether the drift is systematic or
+   scatter. Without `--arm` it measures the twin's own rover instead.
+3. Copy the `turn_pivot_left_m` / `turn_pivot_right_m` lines it prints into
+   `[rover]` in `config/rover_twin.toml` and restart the twin. Lines with
+   `[0.000, 0.000]` mean the drift was scatter: replanning handles that.
+
+Drift larger than the goal tolerance (0.15 m) on one turn cannot be planned
+out after the fact, since the final turn to a heading cannot be corrected:
+calibrate it, or arrive without a heading.
+
 ## Remote operation
 
 `./scripts/remote_dashboard.sh` starts the dashboard and a Cloudflare tunnel
