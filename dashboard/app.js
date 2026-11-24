@@ -14,6 +14,8 @@ let mapVersion = null, mapFetchedAt = 0, mapLoading = false;
 let status = null;
 let motionWasRunning = false;         // to say how a scan or drive ended
 let cameraTurns = Number(localStorage.getItem("rt_camera_turns")) || 0;   // quarter turns clockwise
+let cameraPan = null;                 // the rover's camera pan motor: /api/camera/pan, or null
+const PAN_REFRESH_MS = 1000;
 
 /* ---------- helpers ---------- */
 
@@ -198,10 +200,12 @@ function render(s) {
     stat("pose age (s)", live ? fmt(live.age_s, 1) : "--"),
     stat("map rev", live ? live.rev : "--"),
     stat("tiles", obs ? obs.terrain_tiles : "--"),
+    stat("camera pan (deg)", cameraPan ? fmt(cameraPan.angle_deg, 1) + (cameraPan.moving ? " &#8635;" : "") : "--"),
   ].join("");
   $("twin-start").disabled = s.twin_job.running;
   $("twin-stop").disabled = !s.twin_job.running;
   $("scan-start").disabled = $("drive-start").disabled = s.motion_job.running || !obs;
+  $("camera-forward").disabled = s.motion_job.running || !armed() || !cameraPan;
   $("map-clear").disabled = $("tracking-reset").disabled = s.motion_job.running || !(obs && obs.mapper_connected);
   setLog($("twin-log"), s.twin_job.log);
   setLog($("motion-log"), s.motion_job.log);
@@ -228,6 +232,16 @@ async function poll() {
   }
 }
 
+// The camera's pan angle, straight from the rover, while a rover IP is set.
+async function pollPan() {
+  const ip = $("rover-ip").value.trim();
+  try {
+    cameraPan = (ip && !document.hidden)
+      ? await api(`/api/camera/pan?rover_ip=${encodeURIComponent(ip)}`) : null;
+  } catch (_) { cameraPan = null; }     // no camera firmware, or the rover is off
+  finally { setTimeout(pollPan, PAN_REFRESH_MS); }
+}
+
 /* ---------- actions ---------- */
 
 function wire() {
@@ -239,13 +253,16 @@ function wire() {
   }));
   $("scan-start").addEventListener("click", (e) => withButton(e.target, async () => {
     await post("/api/motion/start", motionBody({ kind: "scan" }));
-    toast(armed() ? "360 scan: phone scanning, the rover turns once the map anchors"
-                  : "360 scan: phone scanning; disarmed, the rover does not turn", "ok");
+    toast(armed() ? "360 scan: phone scanning, the camera turns once the map anchors"
+                  : "360 scan: phone scanning; disarmed, the camera does not turn", "ok");
   }));
   $("drive-start").addEventListener("click", (e) => withButton(e.target, async () => {
     await post("/api/motion/start", motionBody({ kind: "drive", command: $("drive-command").value,
                                                  amount: Number($("drive-amount").value) }));
     toast(armed() ? "Driving: rehearsed first, stopped on the live pose" : "Rehearsing only", "ok");
+  }));
+  $("camera-forward").addEventListener("click", (e) => withButton(e.target, async () => {
+    await post("/api/camera/forward", motionBody({})); toast("Camera turning back to forward", "ok");
   }));
   $("map-clear").addEventListener("click", (e) => withButton(e.target, async () => {
     await post("/api/map/clear"); grid = null; mapVersion = null;
@@ -280,4 +297,5 @@ function wire() {
 
 wire();
 poll();
+pollPan();
 Object.keys(VIEWS).forEach(refreshView);
