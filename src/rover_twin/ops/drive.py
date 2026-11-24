@@ -19,9 +19,9 @@ one that makes none after that is stuck. The rover is stopped on finish, on any
 failure (including a fault the rover reports, or a live pose that is late or
 lost), and on Ctrl-C. Without ``--arm`` nothing moves: the plan is only
 rehearsed. A plan with ``"rehearse": false`` is flown without asking the twin
-(the dashboard's 360 scan, turns in place the twin cannot judge well); the
+(turns in place the twin cannot judge well); the
 live pose still stops every command. While the mapper is connected but has
-not sent a live pose yet (a scan just starting), the drive waits for one.
+not sent a live pose yet (a session just starting), the drive waits for one.
 
 Each command flown is logged to ``--log`` (JSON lines): start and end pose,
 how long it really took, and how long the twin predicted.
