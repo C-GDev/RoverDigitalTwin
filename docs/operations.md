@@ -9,11 +9,19 @@ Run commands from the repository root on the [configured workstation](setup.md).
    and mount the phone on the rover.
 3. Press **360° scan**: it starts the phone scanning, waits for the map to
    anchor (the rover must hold still for a second; the map anchors only once
-   the phone is scanning, so it can be handled before that), then turns. The
-   scan's turns are not rehearsed on the twin; the live pose still stops each.
+   the phone is scanning, so it can be handled before that), then turns the
+   camera's pan motor one full turn; the rover itself does not move. The turn
+   goes away from where the camera is (left from forward, back right from a
+   full turn left), staying within the controller's ±360° limit, and it ends
+   facing forward. The speed level sets how long it takes: 60, 30 or 20 s.
+   The camera's angle shows under the map as **camera pan**, and **Camera
+   forward** turns it back after an interrupted scan. The angle is kept by
+   the rover's Arduino with no sensor: a camera turned by hand reads wrong
+   until it is set forward on the rover (`{"camera_action": {"command":
+   "SET_FORWARD"}}` to its controller).
    Starting the scan on the phone itself works too, once the phone is mounted.
    Then use **Rehearse & drive**. Motion is rehearsed only until the arm
-   switch is on and a rover IP is set. **STOP** stops the rover.
+   switch is on and a rover IP is set. **STOP** stops the wheels and the camera.
 
 Under the map, **Clear map** forgets everything mapped so far (something left
 behind as an obstacle, or a long session whose re-fuses have grown slow) and

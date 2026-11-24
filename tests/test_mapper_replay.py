@@ -60,8 +60,9 @@ def test_noisy_spin_meets_the_fidelity_targets(scan, tmp_path):
         assert s[metric] <= report.TARGETS[metric], metric
     # Depth noise acts along the ray, so vertical faces bleed ~2 sigma toward
     # the camera in a grid without visibility clearing: held here, the 2 cm
-    # target not met.
-    assert s["box_error_m"] < 0.15
+    # target not met. From the second-level mount, 0.55 m up, it is 0.13-0.16 m
+    # over noise seeds 0-4 (this one, seed 0, the worst).
+    assert s["box_error_m"] < 0.17
 
 
 def test_the_loop_closure_removes_odometry_drift(scan, tmp_path):
@@ -284,12 +285,14 @@ def test_depth_of_the_rover_itself_is_not_mapped(tmp_path):
     # A phone pointed down sees a front wheel at the edge of the frame: its face
     # reaches 0.325 m ahead of the centre, past the footprint, and is measured
     # a centimetre either side of that. It is dropped; the floor ahead is kept.
+    # From the mount on the second level, 0.55 m up, the wheel is in frame only
+    # with the phone tilted steeply down: 35 deg.
     mapper = Mapper(TEST_CONFIG, FakeTsdf(), CollectingLink(), tmp_path)
     intr = frames.Intrinsics(180.0, 180.0, 128.0, 96.0, 256, 192)
     depth = np.full((192, 256), 2.0, np.float32)
-    c, s_ = math.cos(math.radians(17.0)), math.sin(math.radians(17.0))
+    c, s_ = math.cos(math.radians(35.0)), math.sin(math.radians(35.0))
     tilt = np.eye(4)
-    tilt[1:3, 1:3] = [[c, s_], [-s_, c]]                     # 17 deg down, as on the lab rover
+    tilt[1:3, 1:3] = [[c, s_], [-s_, c]]
     mapper.mount = mount = frames.Mount(mapper.mount.T_R_C @ tilt, mapper.mount.forward)
     left = np.cross([0.0, 0.0, 1.0], mount.forward)
     wheel = 0.335 * mount.forward + 0.2 * left + [0.0, 0.0, 0.13]

@@ -25,9 +25,9 @@
       <label class="field">
         <span>Speed level</span>
         <select id="level">
-          <option value="1">1 (60 RPM, ~0.035 m/s)</option>
-          <option value="2">2 (100 RPM)</option>
-          <option value="3">3 (140 RPM)</option>
+          <option value="1">1 (60 RPM, ~0.035 m/s; camera turn 60 s)</option>
+          <option value="2">2 (100 RPM; camera turn 30 s)</option>
+          <option value="3">3 (140 RPM; camera turn 20 s)</option>
         </select>
       </label>
       <label class="arm-switch" for="arm-toggle">
@@ -100,6 +100,7 @@
     <h2>Move the rover</h2>
     <div class="form-row">
       <button id="scan-start" class="primary">360&deg; scan</button>
+      <button id="camera-forward" title="Turn the camera back to face forward, the short way round">Camera forward</button>
       <label class="field">
         <span>Command</span>
         <select id="drive-command">
@@ -116,7 +117,7 @@
       <button id="drive-start" class="primary">Rehearse &amp; drive</button>
       <button id="motion-stop" class="danger">STOP</button>
     </div>
-    <p class="hint">Each command is rehearsed on the live map before it runs, and stopped on the live pose. Disarmed, it is only rehearsed. The scan starts the phone scanning, then makes eight 45&deg; turns without rehearsing them: the live pose still stops each turn, and STOP stops the rover.</p>
+    <p class="hint">Each command is rehearsed on the live map before it runs, and stopped on the live pose. Disarmed, it is only rehearsed. The scan starts the phone scanning, then, once the map anchors, turns the camera's pan motor one full turn while the rover stands still; it alternates direction to stay within the controller's &plusmn;360&deg; limit, and ends facing forward. <b>Camera forward</b> brings it back after an interrupted scan. STOP stops the wheels and the camera.</p>
     <pre id="motion-log" class="log" aria-label="drive log"></pre>
   </section>
 </main>
