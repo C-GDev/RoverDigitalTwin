@@ -7,7 +7,10 @@
 # It installs into that user's home:
 #   1. this repository, cloned from GitHub        (~/RoverDigitalTwin)
 #   2. Isaac Sim 6.0.0, unzipped from NVIDIA's standalone zip (~/isaac-sim-6.0.0)
-#   3. then scripts/setup_workstation.sh: .venv with PyTorch and nvblox_torch,
+#   3. iLoader, the app that sideloads the LiveScanner IPA onto the iPhone
+#      (~/Applications/iLoader.AppImage, in the app menu), and the built IPA
+#      copied from the script owner's checkout (git does not keep it)
+#   4. then scripts/setup_workstation.sh: .venv with PyTorch and nvblox_torch,
 #      config/system.env, the GPU checks and the tests.
 #
 # This is the Ubuntu 22.04 laptop path: the lab workstations (24.04) build
@@ -24,6 +27,11 @@ DIR="$HOME/RoverDigitalTwin"
 ISAAC_ZIP_NAME="isaac-sim-standalone-6.0.0-linux-x86_64.zip"
 ISAAC_ROOT="$HOME/isaac-sim-6.0.0"
 ISAAC_ZIP=""
+ILOADER_VERSION="v2.4.0"         # the one the lab phones were installed with
+ILOADER_URL="https://github.com/nab138/iloader/releases/download/$ILOADER_VERSION/iloader-linux-amd64.AppImage"
+ILOADER_SHA256="cb4105f2950f489cb6cc1e4ce2059f50a78930e6e8c90079a114cbe1ba2aa5ca"
+ILOADER="$HOME/Applications/iLoader.AppImage"
+IPA_DIR="ios/LiveScanner/packages"
 MIN_DRIVER=570                   # CUDA 12.8, which the RTX 50xx PyTorch builds need
 MIN_FREE_GB=45                   # Isaac Sim ~30 GB unzipped, .venv ~6 GB, pip cache
 
@@ -65,8 +73,9 @@ say "checking the machine"
 [ "$(uname -m)" = x86_64 ] || die "x86_64 only (found $(uname -m))"
 . /etc/os-release
 case "${VERSION_ID:-}" in
-  22.04) PACKAGES=(git unzip python3-venv python3-pip libglib2.0-0 libgl1) ;;
-  24.04) PACKAGES=(git unzip python3-venv python3-pip libglib2.0-0t64 libgl1) ;;
+  # libfuse2 runs the iLoader AppImage; usbmuxd talks to the iPhone over USB.
+  22.04) PACKAGES=(git unzip curl python3-venv python3-pip libglib2.0-0 libgl1 libfuse2 usbmuxd) ;;
+  24.04) PACKAGES=(git unzip curl python3-venv python3-pip libglib2.0-0t64 libgl1 libfuse2t64 usbmuxd) ;;
   *) die "Ubuntu ${VERSION_ID:-?}: nvblox_torch is published for 22.04 and 24.04 only" ;;
 esac
 ok "$PRETTY_NAME, user $(id -un)"
@@ -129,6 +138,44 @@ if [ -x "$ISAAC_ROOT/post_install.sh" ] && [ ! -L "$ISAAC_ROOT/extension_example
   "$ISAAC_ROOT/post_install.sh" > /dev/null 2>&1 || echo "    (post_install.sh failed: only its desktop icon and examples link are missing)"
 fi
 
+# ------------------------------------------------------------------ iLoader + IPA
+say "iLoader $ILOADER_VERSION in $ILOADER"
+if [ -x "$ILOADER" ] && [ "$(sha256sum "$ILOADER" | cut -d' ' -f1)" = "$ILOADER_SHA256" ]; then
+  ok "already installed"
+else
+  mkdir -p "$(dirname "$ILOADER")"
+  curl -fsSL -o "$ILOADER.partial" "$ILOADER_URL" || die "could not download $ILOADER_URL"
+  [ "$(sha256sum "$ILOADER.partial" | cut -d' ' -f1)" = "$ILOADER_SHA256" ] \
+    || { rm -f "$ILOADER.partial"; die "the iLoader download does not match $ILOADER_VERSION's checksum"; }
+  chmod +x "$ILOADER.partial"
+  mv "$ILOADER.partial" "$ILOADER"
+  ok "downloaded"
+fi
+mkdir -p "$HOME/.local/share/applications"
+cat > "$HOME/.local/share/applications/iloader.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=iLoader
+Comment=Sideload the LiveScanner IPA onto the iPhone
+Exec="$ILOADER" %F
+Terminal=false
+Categories=Utility;
+EOF
+ok "in the app menu"
+
+if ls "$DIR/$IPA_DIR"/*.ipa > /dev/null 2>&1; then
+  ok "IPA already in $DIR/$IPA_DIR"
+else
+  owner_repo="$(cd "$SCRIPT_DIR/.." && pwd)"
+  if [ "$owner_repo" != "$DIR" ] && ls "$owner_repo/$IPA_DIR"/*.ipa > /dev/null 2>&1; then
+    mkdir -p "$DIR/$IPA_DIR"
+    cp "$owner_repo/$IPA_DIR"/*.ipa "$DIR/$IPA_DIR/"
+    ok "IPA copied to $DIR/$IPA_DIR"
+  else
+    echo "    no built IPA to copy: build it (ios/LiveScanner/README.md) or copy one into $DIR/$IPA_DIR"
+  fi
+fi
+
 # ------------------------------------------------------------------ the rest
 say "running scripts/setup_workstation.sh (venv, PyTorch, nvblox, checks, tests: 10-20 min)"
 "$DIR/scripts/setup_workstation.sh" "$ISAAC_ROOT"
@@ -139,5 +186,7 @@ cat <<EOF
     Mapper + twin:   $DIR/scripts/rover_twin.sh
     This account's settings (ROVER_IP, ports): $DIR/config/system.env
     Operations guide: $DIR/docs/operations.md
+    Phone app:       open iLoader (app menu), plug in the iPhone, sign in with
+                     an Apple ID and install the IPA from $DIR/$IPA_DIR
     The twin's first start compiles shaders and can take several minutes.
 EOF
