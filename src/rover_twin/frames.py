@@ -129,6 +129,17 @@ class Mount:
     def T_C_R(self) -> np.ndarray:
         return rigid_inverse(self.T_R_C)
 
+    def turned(self, deg: float) -> "Mount":
+        """This mount with the camera turned ``deg`` (positive: LEFT) about the
+        rover's up axis: a pan motor that came back from a scan short of where
+        it started. Rover poses from it read ``deg`` less. The translation stays
+        as configured (a degree or two moves the lens about a millimetre)."""
+        d = math.radians(deg)
+        Rz = np.array([[math.cos(d), -math.sin(d), 0.0], [math.sin(d), math.cos(d), 0.0], [0.0, 0.0, 1.0]])
+        T_R_C = self.T_R_C.copy()
+        T_R_C[:3, :3] = Rz @ T_R_C[:3, :3]
+        return Mount(T_R_C, self.forward)
+
     def leveled(self, T_W_C: np.ndarray) -> "Mount":
         """This mount with the camera's tilt and roll measured instead of
         configured: ``T_W_C`` (any Z-up frame) is the camera on a rover

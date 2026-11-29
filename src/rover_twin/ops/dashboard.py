@@ -1,6 +1,7 @@
 """Operator dashboard: start the twin, watch the map, the rover, the phone's
-camera and the twin's view, and run a 360 scan or a drive, behind an arm switch. The scan turns the camera's
-pan motor a full turn while the rover stands still (``rover_twin.ops.camera_scan``); a drive is rehearsed first.
+camera and the twin's view, and run a 360 scan, a drive or a mission, behind an arm switch. The scan turns the
+camera's pan motor a full turn while the rover stands still (``rover_twin.ops.camera_scan``); a drive is rehearsed
+first; a mission (``rover_twin.ops.mission``) asks the operator on the page and is answered from there.
 
     scripts/dashboard.sh                # prints http://<workstation>:8090
 
@@ -38,29 +39,48 @@ STATIC = REPO / "dashboard"
 STATE = Path(os.environ.get("DASHBOARD_STATE_DIR", f"/tmp/rover_twin_dashboard-{os.getuid()}"))  # per account
 SPEED = 30                                   # the twin's command speed; the real rover's is --level
 COMMANDS = ("FWD", "REV", "LEFT", "RIGHT")
+EXAMPLE_MISSION = REPO / "docs" / "examples" / "lab_mission.json"
+ASK = "ASK: "                                # how the mission tool asks (--prompts)
 
 
 class Job:
     """One child process and the tail of its output. Stopped like Ctrl-C in a
     terminal (SIGINT to its whole process group), which the drive tool answers
-    by stopping the rover and rover_twin.sh by stopping mapper and twin."""
+    by stopping the rover and rover_twin.sh by stopping mapper and twin.
+    A job started with ``answers`` reads them on stdin: its ``ASK: `` lines
+    are questions, and ``answer`` sends the reply."""
 
     def __init__(self, name: str) -> None:
         self.name, self.popen, self.lock = name, None, threading.Lock()
         self.lines: deque[str] = deque(maxlen=300)
+        self.prompt: str | None = None
 
     def running(self) -> bool:
         return self.popen is not None and self.popen.poll() is None
 
-    def start(self, cmd: list[str]) -> None:
+    def start(self, cmd: list[str], answers: bool = False) -> None:
         with self.lock:
             if self.running():
                 raise RuntimeError(f"{self.name} is already running")
             self.lines.clear()
+            self.prompt = None
             self.popen = subprocess.Popen(cmd, cwd=REPO, env={**os.environ, "PYTHONUNBUFFERED": "1"},
-                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                          stderr=subprocess.STDOUT, start_new_session=True)
+                                          stdin=subprocess.PIPE if answers else subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         threading.Thread(target=self._pump, args=(self.popen,), daemon=True).start()
+
+    def answer(self, text: str) -> None:
+        with self.lock:
+            popen = self.popen
+            if not self.running() or self.prompt is None or popen.stdin is None:
+                raise RuntimeError("nothing is waiting for an answer")
+            self.lines.append(f"> {text or '(Enter)'}")
+            self.prompt = None
+            try:
+                popen.stdin.write((text.replace("\n", " ") + "\n").encode())
+                popen.stdin.flush()
+            except OSError as exc:
+                raise RuntimeError(f"{self.name} is not listening: {exc}") from exc
 
     def stop(self) -> None:
         """Until the whole group is gone, not just its leader: a child left
@@ -83,25 +103,33 @@ class Job:
                 time.sleep(0.2)
 
     def status(self) -> dict:
-        return {"running": self.running(), "returncode": None if self.popen is None else self.popen.poll(),
-                "log": list(self.lines)[-120:]}
+        running = self.running()
+        return {"running": running, "returncode": None if self.popen is None else self.popen.poll(),
+                "log": list(self.lines)[-120:], "prompt": self.prompt if running else None}
 
     def _pump(self, popen: subprocess.Popen) -> None:
         for raw in popen.stdout:
-            self.lines.append(raw.decode("utf-8", "replace").rstrip("\n"))
+            line = raw.decode("utf-8", "replace").rstrip("\n")
+            if line.startswith(ASK):
+                self.prompt = line[len(ASK):]
+            self.lines.append(line)
 
 
 class Dashboard:
     def __init__(self, cfg: config.Config, twin_url: str) -> None:
         self.cfg, self.twin_url = cfg, twin_url.rstrip("/")
         self.twin, self.motion = Job("twin"), Job("motion")
+        self.motion_kind: str | None = None          # "scan", "drive" or "mission"
         STATE.mkdir(parents=True, exist_ok=True)
 
     def status(self) -> dict:
         code, body = self.twin_get("/observation", 2.0)
-        return {"twin_job": self.twin.status(), "motion_job": self.motion.status(),
+        plan, route = STATE / "mission_plan.json", STATE / "route.json"
+        return {"twin_job": self.twin.status(), "motion_job": {**self.motion.status(), "kind": self.motion_kind},
                 "observation": json.loads(body) if code == 200 else None,
-                "rover_ip": os.environ.get("ROVER_IP", "")}
+                "rover_ip": os.environ.get("ROVER_IP", ""),
+                "mission_plan_mtime": plan.stat().st_mtime if plan.is_file() else None,
+                "route_mtime": route.stat().st_mtime if route.is_file() else None}
 
     def twin_get(self, path: str, timeout_s: float) -> tuple[int, bytes]:
         try:
@@ -151,6 +179,64 @@ class Dashboard:
                 cmd += ["--rover-name", os.environ["ROVER_NAME"]]
         (REPO / "runs").mkdir(exist_ok=True)
         self.motion.start(cmd)
+        self.motion_kind = "drive"
+
+    def start_mission(self, body: dict) -> None:
+        """Plan a mission with the students' scheduler on the twin's routes;
+        armed, fly it, with the operator answering its questions on the page.
+        Disarmed it is only planned and rehearsed: from the live pose, or from
+        ``start`` [x, y, yaw_deg] when given."""
+        mission = body.get("mission")
+        if not isinstance(mission, dict) or not isinstance(mission.get("jobs"), list) or not mission["jobs"]:
+            raise ValueError('a mission is a /plan_mission body with a list of "jobs"')
+        for job in mission["jobs"]:
+            if not isinstance(job, dict) or not {"id", "x", "y", "material_kg", "task_min"} <= job.keys():
+                raise ValueError("every job needs id, x, y, material_kg and task_min")
+        if self.motion.running():
+            raise RuntimeError("motion is already running")
+        path, plan, route = STATE / "mission.json", STATE / "mission_plan.json", STATE / "route.json"
+        path.write_text(json.dumps(mission, indent=1))
+        plan.unlink(missing_ok=True)
+        route.unlink(missing_ok=True)
+        (REPO / "runs").mkdir(exist_ok=True)
+        cmd = [sys.executable, "-m", "rover_twin.ops.mission", str(path), "--twin", self.twin_url,
+               "--out", str(plan), "--log", str(REPO / "runs" / "mission_log.jsonl"),
+               "--drive-log", str(REPO / "runs" / "drive_log.jsonl"), "--route-out", str(route)]
+        if body.get("arm"):
+            rover_ip = str(body.get("rover_ip") or "").strip()
+            if not rover_ip:
+                raise ValueError("an armed mission needs the rover's IP")
+            cmd += ["--arm", "--prompts", "--rover-ip", rover_ip, "--level", str(int(body.get("level", 1)))]
+            if os.environ.get("ROVER_NAME"):
+                cmd += ["--rover-name", os.environ["ROVER_NAME"]]
+        elif body.get("start") is not None:
+            try:
+                start = [float(v) for v in body["start"]]
+            except (TypeError, ValueError):
+                start = []
+            if len(start) != 3:
+                raise ValueError("start is [x, y, yaw_deg]")
+            cmd += ["--start", *map(str, start)]
+        self.motion.start(cmd, answers=bool(body.get("arm")))
+        self.motion_kind = "mission"
+
+    def route(self) -> tuple[int, bytes]:
+        """The route being driven, as the driver last planned it."""
+        path = STATE / "route.json"
+        if not path.is_file():
+            return 404, json.dumps({"error": "no route yet"}).encode()
+        return 200, path.read_bytes()
+
+    def mission_plan(self) -> tuple[int, bytes]:
+        plan = STATE / "mission_plan.json"
+        if not plan.is_file():
+            return 404, json.dumps({"error": "no mission planned yet"}).encode()
+        return 200, plan.read_bytes()
+
+    def example_mission(self) -> tuple[int, bytes]:
+        if not EXAMPLE_MISSION.is_file():
+            return 404, json.dumps({"error": "no example mission"}).encode()
+        return 200, EXAMPLE_MISSION.read_bytes()
 
     def start_camera_scan(self, body: dict) -> None:
         """Start the phone scanning, then turn its camera a full turn once the
@@ -162,10 +248,12 @@ class Dashboard:
             raise RuntimeError("motion is already running")
         self.start_phone_scan()
         cmd = [sys.executable, "-m", "rover_twin.ops.camera_scan", "--twin", self.twin_url,
+               "--mapper", f"http://127.0.0.1:{self.cfg.phone.control_port}",
                "--rover-ip", rover_ip, "--level", str(int(body.get("level", 1)))]
         if body.get("arm"):
             cmd.append("--arm")
         self.motion.start(cmd)
+        self.motion_kind = "scan"
 
     def camera_position(self, rover_ip: str) -> tuple[int, dict]:
         """The camera's pan angle from the rover, or why there is none."""
@@ -251,6 +339,12 @@ def serve(dashboard: Dashboard, host: str, port: int) -> ThreadingHTTPServer:
                 self._json(*dashboard.camera_position(query.get("rover_ip", [""])[0].strip()))
             elif path == "/api/twin/view":
                 self._send(*dashboard.image(dashboard.twin_url + "/view.jpg"))
+            elif path == "/api/route":
+                self._send(*dashboard.route(), "application/json")
+            elif path == "/api/mission/plan":
+                self._send(*dashboard.mission_plan(), "application/json")
+            elif path == "/api/mission/example":
+                self._send(*dashboard.example_mission(), "application/json")
             else:
                 self._static(path)
 
@@ -264,6 +358,8 @@ def serve(dashboard: Dashboard, host: str, port: int) -> ThreadingHTTPServer:
                 "/api/motion/start": lambda: dashboard.start_motion(body),
                 "/api/motion/stop": lambda: dashboard.stop_motion(str(body.get("rover_ip") or "").strip()),
                 "/api/camera/forward": lambda: dashboard.camera_forward(body),
+                "/api/mission/start": lambda: dashboard.start_mission(body),
+                "/api/mission/answer": lambda: dashboard.motion.answer(str(body.get("answer", ""))),
                 "/api/map/clear": dashboard.clear_map,
                 "/api/tracking/reset": dashboard.reset_tracking,
             }

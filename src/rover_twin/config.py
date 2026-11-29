@@ -153,6 +153,8 @@ class Elevation:
     attitude_noise_rad: float = 0.003    # camera tilt error (1 sigma)
     footprint_radius_m: float = 0.45     # unseen patch under the rover
     footprint_ring_m: float = 0.2
+    blind_radius_m: float = 0.7          # the camera on its mount sees no ground nearer the rover than this
+    blind_flat_m: float = 0.03           # the ring outside it must be this flat to fill the band in
 
     def __post_init__(self) -> None:
         if self.cell_m <= 0 or self.tile_cells <= 0 or self.step_m <= 0:

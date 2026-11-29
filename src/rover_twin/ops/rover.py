@@ -116,6 +116,10 @@ class Camera:
     def stop(self) -> None:
         self._send({"command": "STOP"})
 
+    def set_forward(self) -> None:
+        """Tell the controller the camera faces forward now: its angle becomes 0."""
+        self._send({"command": "SET_FORWARD"})
+
     def position(self) -> dict:
         """{"angle_deg", "steps", "moving", "age_s"} as the rover reports it."""
         try:

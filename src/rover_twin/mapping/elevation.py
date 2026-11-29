@@ -237,10 +237,35 @@ class ElevationGrid:
             return set()
         return self._set(cells[fill], np.full(fill.sum(), height), np.zeros(fill.sum()), np.full(fill.sum(), INFERRED))
 
-    def _around(self, center_xy):
-        """Cells within the footprint's ring of ``center_xy``: (cells, distance, height, state)."""
+    def infer_blind_band(self, center_xy) -> set[Key]:
+        """Fill the never-seen ground within ``blind_radius_m`` of the rover, the
+        footprint and the band round it the camera cannot see from its mount
+        however it turns (it looks down past the rover's nose, not under it),
+        with the ground beyond, marked inferred, but only where that ground is
+        flat all round: the rover was put down on it. Anything standing in the
+        band tall enough to matter reaches into the camera's view and is
+        observed, not filled."""
         cfg = self.cfg
-        ring = cfg.footprint_radius_m + cfg.footprint_ring_m
+        inner, outer = cfg.footprint_radius_m, cfg.blind_radius_m
+        if outer <= inner:
+            return set()
+        cells, dist, h, state = self._around(center_xy, outer + cfg.footprint_ring_m)
+        in_ring = dist > outer
+        observed = in_ring & (state == OBSERVED)
+        if observed.sum() < 0.75 * in_ring.sum():
+            return set()
+        lo, height, hi = np.percentile(h[observed], [10, 50, 90])
+        if hi - lo > cfg.blind_flat_m:
+            return set()
+        fill = (dist <= outer) & (state == UNKNOWN)
+        return self._set(cells[fill], np.full(fill.sum(), np.float32(height)), np.zeros(fill.sum()),
+                         np.full(fill.sum(), INFERRED))
+
+    def _around(self, center_xy, ring: float | None = None):
+        """Cells within ``ring`` (default the footprint's ring) of ``center_xy``:
+        (cells, distance, height, state)."""
+        cfg = self.cfg
+        ring = cfg.footprint_radius_m + cfg.footprint_ring_m if ring is None else ring
         lo = np.floor((np.asarray(center_xy) - ring) / cfg.cell_m).astype(np.int64)
         span = int(np.ceil(2 * ring / cfg.cell_m)) + 1
         cells = (lo + np.stack(np.mgrid[0:span, 0:span], -1).reshape(-1, 2))

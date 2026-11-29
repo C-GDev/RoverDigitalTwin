@@ -143,3 +143,149 @@ def test_a_rover_that_stays_put_after_its_steps_again_is_stuck(twin, tmp_path):
     outcome = drive(twin, rover, tmp_path, [twin.left(90)])
     assert not outcome.completed and "no progress" in outcome.reason
     assert rover.sent.count("LEFT") == 2 and rover.sent[-1] == "STOP"     # one top-up, then given up
+
+
+class Watched(TwinClient):
+    """The twin, noting what the driver asks it to rehearse and plan."""
+
+    def __init__(self, url):
+        super().__init__(url)
+        self.rehearsed, self.routes = [], []
+
+    def rehearse(self, start, commands, goal=None):
+        self.rehearsed.append([c["command"] for c in commands])
+        return super().rehearse(start, commands, goal)
+
+    def plan_route(self, start, goal, speed=None, rehearse=True):
+        self.routes.append(rehearse)
+        return super().plan_route(start, goal, speed, rehearse)
+
+
+def test_each_command_is_rehearsed_on_its_own_just_before_it_is_sent(twin, tmp_path):
+    watched, rover = Watched(twin.url), FakeRover()
+    outcome = drive(watched, rover, tmp_path, [twin.forward(0.5), twin.left(90), twin.forward(0.3)])
+    assert outcome.completed, outcome.reason
+    assert watched.rehearsed == [["FWD"], ["LEFT"], ["FWD"]]
+
+
+def test_a_route_is_flown_without_rehearsing_it_whole_first(twin, tmp_path):
+    watched, rover = Watched(twin.url), FakeRover()
+    driver = Driver(watched, rover, tmp_path / "log.jsonl", pose=lambda: rover.pose, clock=lambda: rover.t,
+                    sleep=rover.sleep)
+    outcome = driver.go_to((2.4, 0.0))                   # past the box
+    assert outcome.completed, outcome.reason
+    assert watched.routes and not any(watched.routes)    # every route only planned
+    assert all(len(r) == 1 for r in watched.rehearsed)   # and every command rehearsed alone
+
+
+def refusing(base, when):
+    """The twin, refusing (a collision) any single command ``when(start, command)`` says."""
+    class Refusing(Watched):
+        def rehearse(self, start, commands, goal=None):
+            self.rehearsed.append([c["command"] for c in commands])
+            if when(start, commands[0]):
+                return {"approved": False, "reason": "Predicted collision.", "failure_type": "collision",
+                        "step_results": []}
+            return TwinClient.rehearse(self, start, commands, goal)
+    return Refusing(base.url)
+
+
+def go(twin, rover, tmp_path, goal):
+    driver = Driver(twin, rover, tmp_path / "log.jsonl", pose=lambda: rover.pose, clock=lambda: rover.t,
+                    sleep=rover.sleep)
+    return driver.go_to(goal)
+
+
+def test_a_command_the_twin_only_expects_to_drift_is_flown(twin, tmp_path):
+    class Drifting(Watched):
+        def rehearse(self, start, commands, goal=None):
+            result = super().rehearse(start, commands, goal)
+            if commands[0]["command"] in ("LEFT", "RIGHT"):     # every turn ends 16 cm off, hitting nothing
+                return {**result, "approved": False, "failure_type": "goal_not_reached",
+                        "reason": "Final pose error 0.160 m, yaw error 0.2 deg"}
+            return result
+
+    watched, rover = Drifting(twin.url), FakeRover()
+    outcome = go(watched, rover, tmp_path, (0.0, 1.0))           # to the left: a turn, then a drive
+    assert outcome.completed, outcome.reason
+    assert "LEFT" in rover.sent and len(watched.routes) <= 3
+
+
+def test_a_refused_turn_is_made_the_other_way_round(twin, tmp_path):
+    watched, rover = refusing(twin, lambda start, c: c["command"] == "RIGHT"), FakeRover()
+    outcome = go(watched, rover, tmp_path, (0.0, -1.0))          # to the right
+    assert outcome.completed, outcome.reason
+    assert "RIGHT" not in rover.sent and [c for c in rover.sent if c != "STOP"][0] == "LEFT"
+    assert math.hypot(rover.pose[0], rover.pose[1] + 1.0) <= watched.rover["goal_tolerance"][0]
+
+
+def test_a_rover_boxed_in_where_it_stands_backs_off_and_turns_there(twin, tmp_path):
+    def boxed(start, command):           # no turn either way from the start spot
+        return command["command"] in ("LEFT", "RIGHT") and math.hypot(start[0], start[1]) < 0.1
+
+    watched, rover = refusing(twin, boxed), FakeRover()
+    outcome = go(watched, rover, tmp_path, (0.0, -1.0))
+    assert outcome.completed, outcome.reason
+    moves = [c for c in rover.sent if c != "STOP"]
+    assert moves[0] == "REV" and set(moves[1:]) <= {"RIGHT", "LEFT", "FWD"}
+
+
+def test_a_spot_with_no_way_out_stops_the_route_without_looping(twin, tmp_path):
+    watched, rover = refusing(twin, lambda start, c: True), FakeRover()
+    outcome = go(watched, rover, tmp_path, (2.4, 0.0))
+    assert not outcome.completed and outcome.reason.startswith("the twin refused a route")
+    assert outcome.failure_type == "no_way_out" and "back off 0.25 m" in outcome.reason
+    assert len(watched.routes) == 1 and set(rover.sent) == {"STOP"}       # nothing moved
+
+
+def test_a_live_pose_that_pauses_mid_turn_stops_the_rover_and_the_drive_carries_on(twin, tmp_path):
+    rover = FakeRover()
+    gap = {"from": 8.0, "to": 11.0}         # the mapper holds the pose 3 s while it rebuilds the map
+
+    def pose():
+        if gap["from"] <= rover.t < gap["to"]:
+            raise RuntimeError("no fresh live pose from the twin")
+        return rover.pose
+
+    driver = Driver(twin, rover, tmp_path / "log.jsonl", pose=pose, clock=lambda: rover.t, sleep=rover.sleep)
+    outcome = driver.go_to((0.0, -1.0))      # a right turn first
+    assert outcome.completed, outcome.reason
+    log = [json.loads(line) for line in (tmp_path / "log.jsonl").read_text().splitlines()]
+    assert log[0]["status"].startswith("lost the live pose") and log[-1]["status"] == "completed"
+    assert math.hypot(rover.pose[0], rover.pose[1] + 1.0) <= twin.rover["goal_tolerance"][0]
+
+
+def test_a_live_pose_that_never_comes_back_stops_the_drive(twin, tmp_path):
+    rover = FakeRover()
+
+    def pose():
+        if rover.t >= 8.0:
+            raise RuntimeError("no fresh live pose from the twin")
+        return rover.pose
+
+    driver = Driver(twin, rover, tmp_path / "log.jsonl", pose=pose, clock=lambda: rover.t, sleep=rover.sleep)
+    outcome = driver.go_to((0.0, -1.0))
+    assert not outcome.completed and outcome.failure_type == "lost_pose" and "did not come back" in outcome.reason
+    assert rover.sent[-1] == "STOP"
+
+
+def test_the_route_being_driven_is_kept_for_the_map_as_it_changes(twin, tmp_path):
+    rover, seen = FakeRover(), []
+    out = tmp_path / "route.json"
+    driver = Driver(twin, rover, tmp_path / "log.jsonl", pose=lambda: rover.pose, clock=lambda: rover.t,
+                    sleep=rover.sleep, route_out=out)
+    show = driver._show
+
+    def watched(**fields):
+        show(**fields)
+        seen.append(json.loads(out.read_text()))
+
+    driver._show = watched
+    outcome = driver.go_to((2.4, 0.0))                      # round the box: a corner, so planned again
+    assert outcome.completed, outcome.reason
+    flying = [s for s in seen if s["active"]]
+    assert len(flying) >= 2 and all(len(s["waypoints"]) >= 2 for s in flying)
+    assert flying[0]["waypoints"] != flying[-1]["waypoints"]           # it changed on the way
+    assert [s["routes"] for s in flying] == list(range(1, len(flying) + 1))
+    final = json.loads(out.read_text())
+    assert final["active"] is False and final["completed"] and final["goal"] == [2.4, 0.0]

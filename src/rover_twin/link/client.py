@@ -40,7 +40,9 @@ class LinkClient:
     """Connects to the mapper (retrying), and keeps only what the twin still
     has to apply: every tile not yet applied, the latest pose, the latest mesh.
     Taking them all at once keeps the stream's order: no pose is handed over
-    without the tiles that were sent before it."""
+    without the tiles that were sent before it. The newest pose is also kept
+    as it arrives (``latest_pose``), for readers that must not wait for the
+    twin's loop, which a rehearsal holds up for seconds at a time."""
 
     def __init__(self, host: str, port: int, retry_s: float = 0.5) -> None:
         self._address, self._retry_s = (host, port), retry_s
@@ -48,6 +50,7 @@ class LinkClient:
         self._pending = Update()
         self._closed = threading.Event()
         self.connected = threading.Event()
+        self.latest_pose: LivePose | None = None        # replaced whole, so read from any thread
         self._thread = threading.Thread(target=self._run, name="link-client", daemon=True)
         self._thread.start()
 
@@ -72,6 +75,8 @@ class LinkClient:
                         message = decode(payload)
                         with self._lock:
                             self._pending.merge(message)
+                        if isinstance(message, LivePose):
+                            self.latest_pose = message
             except (OSError, ValueError, struct.error):
                 pass       # reconnect; the mapper answers with a fresh snapshot
             self.connected.clear()

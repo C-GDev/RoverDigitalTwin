@@ -1,4 +1,4 @@
-"""Fly a plan on the real rover, one command at a time, rehearsing first.
+"""Fly a plan on the real rover, one command at a time, each rehearsed just before it is sent.
 
     python -m rover_twin.ops.drive plan.json                      # rehearse from the live pose
     python -m rover_twin.ops.drive plan.json --start 0 0 0        # rehearse from a pose (offline twin)
@@ -10,10 +10,10 @@
 the twin's schema (docs/twin-api.md); without a goal it is where the rest of the commands end
 on flat ground from the live pose at each rehearsal, so the drift of one
 command (a turn in place wanders) does not refuse the next; give a goal when
-where the rover ends up matters. Before every command, the rest of the plan is
-rehearsed from the rover's live pose on the latest map, and a refusal stops
-the drive there: that is the moment for the software that wrote the plan to
-replan. A command is sent as a bounded step count (ops/rover.py) and stopped
+where the rover ends up matters. Each command is rehearsed on its own from
+the rover's live pose on the latest map just before it is sent (the last one
+against the plan's goal, when there is one), and a refusal stops the drive
+there: that is the moment for the software that wrote the plan to replan. A command is sent as a bounded step count (ops/rover.py) and stopped
 when the live pose says it is done. Wheel slip can spend those steps short of
 the target (the firmware then stops by itself), so a rover that stops early
 is sent the command's steps again, as often as it keeps making progress;
@@ -26,12 +26,18 @@ live pose still stops every command. While the mapper is connected but has
 not sent a live pose yet (a session just starting), the drive waits for one.
 
 With ``--to X Y [YAW_DEG]`` the twin plans the route (``POST /plan_route``):
-around obstacles, over known ground, rehearsed. A route's plans end at its
-corners. Armed, the rover flies the route's first plan, then the twin plans
-again from the live pose, and so on until the rover is within the goal
+around obstacles, over known ground. A route's plans end at its corners.
+Armed, the route is not rehearsed as a whole: the rover flies its first plan
+command by command (each rehearsed just before it is sent), then the twin
+plans again from the live pose, and so on until the rover is within the goal
 tolerance, so drift and a map that changed on the way are planned around
-rather than refused: a plan whose rest the twin refuses only because the
-rover has drifted off its goal is planned again from where the rover is.
+rather than refused: a command the twin only expects to end off its aim is
+flown. One the twin refuses (it would hit something or cross unseen ground)
+is got round by a way out, each rehearsed first: a turn the other way round,
+backing off 0.25 or 0.5 m, edging forward; then the route is planned again.
+A way out is tried once from each spot, so a route that keeps leading back
+stops, as does a spot with none left. Disarmed, the whole route is planned
+and rehearsed.
 
 Each command flown is logged to ``--log`` (JSON lines): start and end pose,
 how long it really took, and how long the twin predicted.
@@ -62,6 +68,10 @@ TIMEOUT_S = 120.0                     # one command, however slow the rover
 SETTLE_S = 0.5                        # after STOP, before the next live pose
 POSE_WAIT_S = 15.0                    # for the first live pose of a scan just starting
 MAX_ROUTE_PLANS = 20                  # of one --to drive, replanning after each
+BACK_OFF_M = (0.25, 0.5)              # ways out of a spot where the twin refused a command
+EDGE_M = 0.25
+WAY_OUT_CELL_M = 0.1                  # a way out is tried once from each spot this size
+POSE_PAUSES = 5                       # live-pose gaps one drive to a point waits out
 
 
 @dataclass(frozen=True)
@@ -70,50 +80,92 @@ class Outcome:
     reason: str
     commands_done: int
     failure_type: str | None = None      # the twin's, when it refused the rest of the plan
+    refused: dict | None = None          # the command the twin refused, if that is what stopped it
 
 
 class Driver:
     def __init__(self, twin: TwinClient, rover: Rover, log: Path | None = None, pose=None,
-                 clock=time.monotonic, sleep=time.sleep) -> None:
+                 clock=time.monotonic, sleep=time.sleep, route_out: Path | None = None) -> None:
         self.twin, self.rover, self.log = twin, rover, log
         self.pose = pose or (lambda: live_pose(twin))
         self.clock, self.sleep = clock, sleep
+        self.route_out = route_out          # the route being driven, rewritten as it changes (the dashboard's map)
+        self._shown: dict = {}
 
-    def run(self, commands: list[dict], goal=None, rehearse: bool = True) -> Outcome:
+    def run(self, commands: list[dict], goal=None, rehearse: bool = True, drift_ok: bool = False) -> Outcome:
+        """Fly ``commands`` one at a time, each rehearsed on its own from the
+        live pose just before it is sent. With ``drift_ok``, a command the
+        twin refuses only because it ends off where it was aimed (it hit
+        nothing: goal_not_reached) is flown anyway, for a caller that plans
+        again from where the rover really is."""
         try:
-            start = self.pose()
+            start = self.wait_for_pose()        # stopped, the mapper may be rebuilding the map
+            if start is None:
+                return Outcome(False, "no fresh live pose: is the phone mapping?", 0, "lost_pose")
             for i, command in enumerate(commands):
                 predicted_s = None
                 if rehearse:
-                    check = self.twin.rehearse(start, commands[i:], goal)
-                    if not check["approved"]:
-                        return Outcome(False, f"command {i}: the twin refused the rest of the plan: "
+                    last = i == len(commands) - 1
+                    check = self.twin.rehearse(start, [command], goal if last else None)
+                    drift = check.get("failure_type") == "goal_not_reached"
+                    if not check["approved"] and not (drift_ok and drift):
+                        return Outcome(False, f"command {i}: the twin refused it: "
                                               f"{check.get('failure_type')}: {check['reason']}", i,
-                                       check.get("failure_type"))
+                                       check.get("failure_type"), command)
+                    if not check["approved"]:
+                        print(f"  {i}: the twin has it ending off its aim ({check['reason']}); "
+                              "flying it, the route is planned again from where it ends")
                     predicted_s = check["step_results"][0]["duration_s"]
                 status, end, seconds = self._fly(command, start)
                 self._record(i, command, start, end, status, seconds, predicted_s)
                 if status != "completed":
-                    return Outcome(False, f"command {i}: {status}", i)
+                    return Outcome(False, f"command {i}: {status}", i,
+                                   "lost_pose" if status.startswith("lost the live pose") else None)
                 self.sleep(SETTLE_S)
-                start = self.pose()
+                start = self.wait_for_pose()
+                if start is None:
+                    return Outcome(False, f"command {i + 1}: no fresh live pose after the last one", i + 1,
+                                   "lost_pose")
             return Outcome(True, "plan flown", len(commands))
         finally:
             self.rover.stop()
 
     def go_to(self, goal, max_plans: int = MAX_ROUTE_PLANS) -> Outcome:
+        self._shown = {"goal": list(goal), "waypoints": [], "routes": 0}
+        outcome = self._go_to(goal, max_plans)
+        self._show(active=False, completed=outcome.completed, status=outcome.reason)
+        return outcome
+
+    def _show(self, **fields) -> None:
+        """Rewrite ``route_out`` (whole, by rename, so a reader never sees half)."""
+        self._shown.update(fields, t=time.time())
+        if self.route_out is None:
+            return
+        tmp = self.route_out.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._shown))
+        tmp.replace(self.route_out)
+
+    def _go_to(self, goal, max_plans: int) -> Outcome:
         """Drive to ``goal``, (x, y) or (x, y, yaw_deg), on routes the twin
-        plans: fly the first plan of a route from the live pose, then plan
-        again from where the rover is, until it is within the goal tolerance.
-        A plan the drift has taken off its goal (the twin: goal_not_reached,
-        nothing hit) is planned again from the live pose, not given up on."""
+        plans: fly the first plan of a route from the live pose, each command
+        rehearsed just before it is sent, then plan again from where the rover
+        is, until it is within the goal tolerance. Drift the twin predicts is
+        flown and planned around. A command the twin refuses (it would hit
+        something or cross unseen ground) is got round by a way out
+        (:meth:`_way_out`: the turn the other way round, backing off), then
+        the route is planned again; a spot with no way out left stops it.
+        A live pose that pauses (the mapper holds it while it rebuilds the map
+        after a loop closure) stops the rover; once it is back the route is
+        planned again from there."""
         tol_m, tol_deg = self.twin.rover["goal_tolerance"]
-        done = 0
+        done, tried, pauses = 0, set(), 0
         for _ in range(max_plans):
-            pose = self.pose()
+            pose = self.wait_for_pose()
+            if pose is None:
+                return Outcome(False, "no fresh live pose: is the phone mapping?", done, "lost_pose")
             if _arrived(pose, goal, tol_m, tol_deg):
                 return Outcome(True, "arrived", done)
-            route = self.twin.plan_route(pose, goal)
+            route = self.twin.plan_route(pose, goal, rehearse=False)
             if not route["approved"]:
                 return Outcome(False, f"the twin refused a route from ({pose[0]:.2f}, {pose[1]:.2f}): "
                                       f"{route.get('failure_type')}: {route['reason']}", done)
@@ -121,15 +173,84 @@ class Driver:
                 return Outcome(True, "arrived", done)
             plan = route["plans"][0]
             print(f"route: {route['reason']}; flying plan 1 of {len(route['plans'])}")
+            self._show(active=True, waypoints=route["waypoints"], routes=self._shown["routes"] + 1,
+                       status=f"{route['reason']}; flying plan 1 of {len(route['plans'])}")
             g = plan["goal"]
-            outcome = self.run(plan["commands"], (g["x"], g["y"], g["yaw_deg"]))
+            outcome = self.run(plan["commands"], (g["x"], g["y"], g["yaw_deg"]), drift_ok=True)
             done += outcome.commands_done
-            if not outcome.completed and outcome.failure_type == "goal_not_reached":
-                print(f"drifted off the plan ({outcome.reason}); planning again from the live pose")
+            if outcome.completed:
                 continue
-            if not outcome.completed:
+            if outcome.failure_type == "lost_pose" and pauses < POSE_PAUSES:
+                pauses += 1
+                print("the live pose paused (a map rebuild?): the rover is stopped; waiting for it")
+                if self.wait_for_pose() is None:
+                    return Outcome(False, f"{outcome.reason}; it did not come back within {POSE_WAIT_S:.0f} s",
+                                   done, "lost_pose")
+                continue
+            if outcome.refused is None:              # a fault, a lost pose, a stall: not the twin's to plan round
                 return Outcome(False, outcome.reason, done, outcome.failure_type)
+            print(f"{outcome.reason}; looking for a way out")
+            self._show(status=f"looking for a way out: {outcome.reason}")
+            moved, failure = self._way_out(outcome.refused, tried)
+            done += moved
+            if failure is not None:
+                return Outcome(False, failure.reason, done, failure.failure_type)
         return Outcome(False, f"not within the goal tolerance after {max_plans} plans", done)
+
+    def wait_for_pose(self, timeout_s: float = POSE_WAIT_S):
+        """A fresh live pose, waiting up to ``timeout_s`` for one; None if none came."""
+        t0 = self.clock()
+        while True:
+            try:
+                return self.pose()
+            except (OSError, RuntimeError):
+                if self.clock() - t0 > timeout_s:
+                    return None
+                self.sleep(0.5)
+
+    def _way_out(self, refused: dict, tried: set) -> tuple[int, Outcome | None]:
+        """The moves that get the rover past a command the twin refused, tried
+        in turn from the live pose, each rehearsed first: for a turn, the same
+        heading the other way round, then backing off (or edging forward) to
+        turn somewhere else; for a drive, backing off. A move already tried
+        from about here is not tried again, so a route that keeps leading
+        back stops. (commands flown, None) once one is flown, else a failure."""
+        pose = self.wait_for_pose()
+        if pose is None:
+            return 0, Outcome(False, "no fresh live pose: is the phone mapping?", 0, "lost_pose")
+        here = (round(pose[0] / WAY_OUT_CELL_M), round(pose[1] / WAY_OUT_CELL_M))
+        speed, units = refused.get("speed", 30), self.twin.rover["distance_units_per_m"]
+        kind, size = refused["command"], refused["distance"]
+
+        def drive(command: str, m: float) -> list[dict]:
+            return [{"command": command, "speed": speed, "distance": round(m * units)}]
+
+        moves = []
+        if kind in ("LEFT", "RIGHT"):
+            other = 360 - size
+            if 0 < other <= self.twin.rover["max_turn_deg"]:
+                moves.append((f"turn {other} deg {'right' if kind == 'LEFT' else 'left'} instead",
+                              [{"command": "RIGHT" if kind == "LEFT" else "LEFT", "speed": speed, "distance": other}]))
+        if kind != "REV":
+            moves += [(f"back off {m:g} m", drive("REV", m)) for m in BACK_OFF_M]
+        if kind != "FWD":
+            moves.append((f"edge forward {EDGE_M:g} m", drive("FWD", EDGE_M)))
+        why = []
+        for name, commands in moves:
+            if (here, name) in tried:
+                continue
+            tried.add((here, name))
+            outcome = self.run(commands, drift_ok=True)
+            if outcome.completed:
+                print(f"way out: {name}")
+                return outcome.commands_done, None
+            if outcome.refused is None:
+                return outcome.commands_done, outcome
+            why.append(f"{name}: {outcome.reason.split(': ', 1)[-1]}")
+        return 0, Outcome(False, f"the twin refused a route from ({pose[0]:.2f}, {pose[1]:.2f}) and every way "
+                                 f"out of there: refused {refused['command']} {refused['distance']}"
+                                 + (f"; {'; '.join(why)}" if why else "; every way out already tried here"),
+                          0, "no_way_out")
 
     def _fly(self, command: dict, start) -> tuple[str, tuple, float]:
         """Send one command and stop it when the live pose has done it:
@@ -231,6 +352,7 @@ def main(argv: list[str] | None = None) -> None:
                         help="wheel speed level: 60, 100 or 140 motor RPM")
     parser.add_argument("--arm", action="store_true", help="move the real rover")
     parser.add_argument("--log", type=Path, default=Path("drive_log.jsonl"))
+    parser.add_argument("--route-out", type=Path, help="keep the route being driven here, as it changes")
     parser.add_argument("--start", type=float, nargs=3, metavar=("X", "Y", "YAW_DEG"),
                         help="rehearse from this pose instead of the live one (not with --arm)")
     args = parser.parse_args(argv)
@@ -254,7 +376,8 @@ def main(argv: list[str] | None = None) -> None:
                                                           "turn_deg", "waypoints")}, indent=1))
             print(f"{len(route['plans'])} plans; not armed: nothing was sent to the rover")
             return
-        outcome = Driver(twin, Rover(args.rover_ip, args.level, name=args.rover_name), args.log).go_to(tuple(args.to))
+        outcome = Driver(twin, Rover(args.rover_ip, args.level, name=args.rover_name), args.log,
+                         route_out=args.route_out).go_to(tuple(args.to))
         print(("done: " if outcome.completed else "stopped: ") + outcome.reason)
         return
     plan = json.loads(args.plan.read_text())

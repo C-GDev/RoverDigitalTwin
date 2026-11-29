@@ -1,3 +1,4 @@
+import pytest
 import time
 
 import numpy as np
@@ -73,3 +74,21 @@ def test_a_twin_connecting_mid_run_gets_the_map_the_mapper_holds(scan, tmp_path)
     finally:
         client.close()
         server.close()
+
+
+def test_a_mount_correction_goes_through_the_phone_stream():
+    from rover_twin.phone.protocol import LENGTH, MountYaw, decode, encode
+    message = decode(encode(MountYaw(-1.25, 3.5))[LENGTH.size:])
+    assert isinstance(message, MountYaw) and message.deg == -1.25 and message.t_phone == 3.5
+
+
+def test_a_turned_mount_reads_the_rover_that_much_less():
+    import numpy as np
+    from support import TEST_CONFIG
+    from rover_twin.frames import Mount, rover_pose
+    mount = Mount.from_config(TEST_CONFIG)
+    T_W_C = mount.T_R_C.copy()                     # a camera standing still
+    before = rover_pose(T_W_C, mount).yaw_deg
+    turned = mount.turned(2.0)
+    assert rover_pose(T_W_C, turned).yaw_deg == pytest.approx(before - 2.0, abs=1e-9)
+    assert np.allclose(turned.T_R_C[:3, 3], mount.T_R_C[:3, 3])

@@ -10,7 +10,9 @@ requests from the HTTP API run as jobs in the same loop, so the terrain never
 changes under a rollout and the next one starts from the latest map; the
 operator's view is drawn as a rollout runs, so a rehearsal plays on screen,
 and captured for the dashboard (``GET /view.jpg``). The live pose is answered
-at once, never behind a job: the drive loop stops the real rover on it.
+at once, never behind a job, and as the link received it, not as the loop
+last applied it, so it stays fresh through a rehearsal: the drive loop stops
+the real rover on it.
 """
 
 from __future__ import annotations
@@ -249,8 +251,12 @@ class Twin:
                 "turn_pivot_m": {"LEFT": list(rc.turn_pivot_left_m), "RIGHT": list(rc.turn_pivot_right_m)}}
 
     def observation(self) -> dict:
-        """From any thread: it reads only what the loop replaces whole."""
+        """From any thread: it reads only what the loop and the link replace whole.
+        The live pose is the newest the link has, even while a job holds the loop."""
         pose, live = self.rover_pose, self.live
+        latest = getattr(self.link, "latest_pose", None)
+        if latest is not None and (live is None or latest.t_arrival > live.t_arrival):
+            live = latest
         return {
             "rover_pose": {"x": pose.x, "y": pose.y, "yaw_deg": pose.yaw_deg},
             "live_pose": None if live is None else {

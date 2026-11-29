@@ -18,7 +18,17 @@ Run commands from the repository root on the [configured workstation](setup.md).
    forward** turns it back after an interrupted scan. The angle is kept by
    the rover's Arduino with no sensor: a camera turned by hand reads wrong
    until it is set forward on the rover (`{"camera_action": {"command":
-   "SET_FORWARD"}}` to its controller).
+   "SET_FORWARD"}}` to its controller). The pan gearbox has play, so the
+   camera comes back a degree or two off where it started; the rover stood
+   still, so the scan compares the phone's heading before and after, turns
+   the camera back by what the phone measures, and tells the controller that
+   is forward (SET_FORWARD), so its angle reads 0 where the camera really
+   faces forward; after a turn left (ending at +360) it is told forward
+   first, so turning on stays within the ±360° limit. What the motor cannot
+   take out, the mapper takes as the camera's heading on the rover ("camera
+   came back ... deg off" in the log). A controller that stops a few degrees
+   short of the turn is taken as done. Set the camera forward before the
+   first scan of a session: that heading is the rover's forward from then on.
    Starting the scan on the phone itself works too, once the phone is mounted.
    Then use **Rehearse & drive**. Motion is rehearsed only until the arm
    switch is on and a rover IP is set. **STOP** stops the wheels and the camera.
@@ -65,7 +75,18 @@ See [the API reference](twin-api.md) for command units, limits and refusal resul
 A mission file lists excavation jobs in the twin frame and the
 [`/plan_mission`](twin-api.md) options; `docs/examples/lab_mission.json` is
 five jobs on the saved lab map with a 20 min limit. Team 1's scheduler picks
-the order, the twin routes and rehearses every leg.
+the order and the twin routes every leg. Armed, the legs are not rehearsed
+up front: each command is rehearsed on its own just before it is sent. Disarmed,
+every leg is rehearsed, so the whole mission can be watched in the twin first.
+
+On the dashboard, the **Mission** panel takes the mission as JSON (it starts
+from the lab example; **Load example** puts it back) and marks its jobs on
+the map. **Plan mission**, disarmed, plans and rehearses every leg from the live pose
+and shows the stops, the legs and any job left out, with the route dashed on
+the map. Armed, **Plan & fly mission** flies it as below, and the panel asks
+the operator's questions with buttons (**Yes**/**No**, **Done**/**Skip job**);
+the header shows "mission is asking you" while it waits. STOP ends it. Or
+from the command line:
 
 ```bash
 .venv/bin/python -m rover_twin.ops.mission docs/examples/lab_mission.json --start 0 0 0 --out plan.json   # offline twin
@@ -78,7 +99,7 @@ nothing. Armed, it shows the plan and waits for `y`, then for each step:
 
 | Step | Rover | Operator |
 |---|---|---|
-| Drive | Goes to the next stop on routes the twin plans and rehearses, replanning the route from the live pose | Watch; STOP or Ctrl-C stops it |
+| Drive | Goes to the next stop on routes the twin plans, rehearsing each command just before sending it and replanning the route from the live pose after each corner | Watch; STOP or Ctrl-C stops it |
 | Dig | Waits at the job | Run the drums; Enter when done, or `skip` |
 | Unload, charge | Waits at base | Do it; Enter when done |
 
@@ -91,7 +112,18 @@ and 20% behind its plan. Base stays where the mission started unless the
 file gives `base`. Steps and plans go to `mission_log.jsonl`, commands to
 `drive_log.jsonl`. The first armed run needs the same supervision as the
 hardware trial above.
-The driver rehearses the remaining plan before each command and stops on a
+Driving to a point, a command the twin only expects to end off its aim is
+flown, and the route planned again from where it ends. One it refuses (a
+collision, unseen ground) is got round by a way out, each rehearsed first:
+the turn the other way round, backing off 0.25 or 0.5 m, edging forward
+0.25 m; each is tried once from a spot, and a spot with none left stops the
+drive ("every way out"), which a mission answers by planning again with
+every leg rehearsed. A live pose that pauses mid-command stops the rover;
+the drive waits up to 15 s for it and plans again from there. The mapper
+holds the pose while it rebuilds the map after a loop closure (seconds, in a
+long session), so it waits to rebuild until the camera has held still for a
+second: between commands, not during a turn.
+The driver rehearses each command on its own just before sending it and stops on a
 refusal, stale/lost pose, controller fault, completion or Ctrl-C.
 
 The drive tool has only been tested against a simulated rover. For the first
@@ -109,8 +141,11 @@ turn to turn is planned for, once measured, as a pivot in `[rover]`.
 
 1. Check the phone mount first. The live pose is the phone's carried to the
    rover centre by `[mount] translation_m`; an error there makes a perfect
-   turn look like drift. With the phone in Team 1's clamp, re-measure the
-   floor's distance below the camera from a recording.
+   turn look like drift. A 360° scan measures it: the rover stands still, so
+   its centre should stay put while the camera turns. On 28 Nov it drew a
+   9.3 cm circle with the lens taken to be on the pan axis; the lens offset
+   that holds it still (now in the config) took two thirds of the "drift"
+   out of the mission's 70° turn.
 2. With room to turn and someone at the hardware stop, start the twin and
    the scan, then:
 

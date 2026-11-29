@@ -1,3 +1,4 @@
+import math
 import numpy as np
 import pytest
 
@@ -263,3 +264,26 @@ def test_a_wall_seen_only_at_its_foot_up_close_keeps_its_top():
     for _ in range(10):
         look(grid, camera_at(2.6), WALL)                   # from 0.4 m: only its foot
     assert height_at(grid, 3.01, 0.01) == pytest.approx(top)
+
+
+def test_the_band_the_camera_cannot_see_round_the_rover_is_filled_when_the_ground_round_it_is_flat():
+    cfg = Elevation(cell_m=0.02, tile_cells=16, footprint_radius_m=0.2, footprint_ring_m=0.1, blind_radius_m=0.4)
+    grid = ElevationGrid(cfg)
+    floor = patch_points(-0.6, 0.6, -0.6, 0.6, 0.01)
+    grid.integrate(floor[np.hypot(floor[:, 0], floor[:, 1]) > 0.4], CAMERA)   # seen only beyond 0.4 m
+    assert grid.infer_footprint((0.0, 0.0)) == set()                         # its ring (0.2-0.3 m) is unseen
+    assert grid.infer_blind_band((0.0, 0.0))
+    inferred = grid.points(INFERRED)
+    r = np.hypot(inferred[:, 0], inferred[:, 1])
+    assert r.min() < 0.05 and r.max() <= 0.4 and np.allclose(inferred[:, 2], 0.01, atol=1e-6)
+    assert len(inferred) > 0.9 * math.pi * 0.4 ** 2 / 0.02 ** 2              # nothing left unseen inside 0.4 m
+
+
+def test_the_blind_band_is_left_unseen_where_the_ground_round_it_is_not_flat():
+    cfg = Elevation(cell_m=0.02, tile_cells=16, footprint_radius_m=0.2, footprint_ring_m=0.1, blind_radius_m=0.4)
+    grid = ElevationGrid(cfg)
+    floor = patch_points(-0.6, 0.0, -0.6, 0.6, 0.0)
+    slope = patch_points(0.0, 0.6, -0.6, 0.6, 0.08)                         # a step up on one side
+    for points in (floor, slope):
+        grid.integrate(points[np.hypot(points[:, 0], points[:, 1]) > 0.4], CAMERA)
+    assert grid.infer_blind_band((0.0, 0.0)) == set()

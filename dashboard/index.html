@@ -77,6 +77,9 @@
       <span><i class="swatch inferred"></i>under the rover, inferred</span>
       <span><i class="swatch unknown"></i>not seen</span>
       <span><i class="swatch rover"></i>rover (live pose)</span>
+      <span><i class="swatch job"></i>mission job</span>
+      <span><i class="swatch route"></i>planned mission route</span>
+      <span><i class="swatch live-route"></i>route being driven</span>
     </div>
     <div class="stats-row" id="stats-row"></div>
     <div class="button-row">
@@ -119,6 +122,37 @@
     </div>
     <p class="hint">Each command is rehearsed on the live map before it runs, and stopped on the live pose. Disarmed, it is only rehearsed. The scan starts the phone scanning, then, once the map anchors, turns the camera's pan motor one full turn while the rover stands still; it alternates direction to stay within the controller's &plusmn;360&deg; limit, and ends facing forward. <b>Camera forward</b> brings it back after an interrupted scan. STOP stops the wheels and the camera.</p>
     <pre id="motion-log" class="log" aria-label="drive log"></pre>
+  </section>
+
+  <section class="card" id="mission-control">
+    <div class="section-head">
+      <h2>Mission</h2>
+      <div class="button-row">
+        <button id="mission-example" class="small" title="Replace the jobs below with docs/examples/lab_mission.json">Load example</button>
+      </div>
+    </div>
+    <div class="mission-grid">
+      <div class="mission-input">
+        <label class="field">
+          <span>Jobs and options (a <code>/plan_mission</code> body, twin frame, metres)</span>
+          <textarea id="mission-json" rows="14" spellcheck="false" autocomplete="off"></textarea>
+        </label>
+        <div class="button-row">
+          <button id="mission-start" class="primary">Plan mission</button>
+          <button id="mission-stop" class="danger">STOP</button>
+        </div>
+        <p class="hint">The students' scheduler picks the order and the twin routes every leg, from the rover's live pose. Disarmed, every leg is rehearsed in the twin and the plan shown on the map; nothing moves. Armed, the legs are only planned (fast), it shows the plan and asks before anything moves, then drives stop to stop, rehearsing each command just before sending it; at each job it waits while you run the drums, and at base while you unload or charge. Answer its questions here. There is no battery telemetry: the battery is estimated. STOP stops the rover and ends the mission.</p>
+      </div>
+      <div class="mission-output">
+        <div id="mission-prompt" class="prompt" hidden>
+          <div class="prompt-text" id="mission-prompt-text"></div>
+          <div class="button-row" id="mission-prompt-buttons"></div>
+        </div>
+        <div id="mission-now" class="mission-now" hidden></div>
+        <div id="mission-plan" class="mission-plan"><p class="hint">No mission planned yet.</p></div>
+        <pre id="mission-log" class="log" aria-label="mission log"></pre>
+      </div>
+    </div>
   </section>
 </main>
 
