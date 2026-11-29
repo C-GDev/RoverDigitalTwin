@@ -40,6 +40,7 @@ _IMAGE = struct.Struct("<ffffIII")
 _DEPTH = struct.Struct("<IIII")
 _POSE = struct.Struct("<II")
 _IMU = struct.Struct("<6f")
+_MOUNT_YAW = struct.Struct("<d")
 
 
 class Msg(IntEnum):
@@ -56,6 +57,7 @@ class Msg(IntEnum):
     RESET_TRACKING = 15   # host -> phone: restart ARKit's tracking
     TRACKING_RESET = 16   # phone: ARKit restarted; later poses are in a new ARKit world
     CLEAR_MAP = 17        # host, into the phone stream: forget the map, keep the anchor
+    MOUNT_YAW = 18        # host, into the phone stream: the camera turned on the rover by deg (MountYaw)
 
 
 class ProtocolError(ValueError):
@@ -106,7 +108,16 @@ class Event:
     t_phone: float = 0.0
 
 
-Message = Union[RgbdFrame, PhonePose, Imu, Event]
+@dataclass(frozen=True)
+class MountYaw:
+    """The camera has turned ``deg`` (positive: LEFT) on the rover since the
+    mount was last set: the pan motor came back from a scan off where it was."""
+
+    deg: float
+    t_phone: float = 0.0
+
+
+Message = Union[RgbdFrame, PhonePose, Imu, Event, MountYaw]
 
 
 def decode(payload: bytes) -> Message | None:
@@ -131,6 +142,9 @@ def decode(payload: bytes) -> Message | None:
         _expect(len(body) == _IMU.size, "imu")
         v = _IMU.unpack(body)
         return Imu(t, v[:3], v[3:])
+    if kind == Msg.MOUNT_YAW:
+        _expect(len(body) == _MOUNT_YAW.size, "mount yaw")
+        return MountYaw(_MOUNT_YAW.unpack(body)[0], t)
     if kind == Msg.HEARTBEAT:
         return None
     return Event(kind, t)
@@ -166,6 +180,8 @@ def encode(message: Message) -> bytes:
         kind, T, body = Msg.PHONE_POSE, message.T_A_C, _POSE.pack(message.tracking, 0)
     elif isinstance(message, Imu):
         kind, body = Msg.IMU, _IMU.pack(*message.accel, *message.gyro)
+    elif isinstance(message, MountYaw):
+        kind, body = Msg.MOUNT_YAW, _MOUNT_YAW.pack(message.deg)
     else:
         kind = message.kind
     wire = to_wire(np.eye(4) if T is None else T @ PHONE_T_CV)

@@ -145,3 +145,48 @@ def test_a_time_limit_ends_the_mission_with_the_cargo_home(url, tmp_path):
     assert outcome.completed, outcome.reason
     assert 0 < len(outcome.account.done) < 3 and outcome.account.load_kg == 0
     assert math.hypot(rover.pose[0], rover.pose[1]) <= twin.rover["goal_tolerance"][0]
+
+
+def test_the_dashboard_asks_on_a_line_and_a_closed_stdin_stops_the_rover():
+    import io
+    from rover_twin.ops.mission import ask_line
+    out = io.StringIO()
+    assert ask_line("Start the mission? [y/N] ", io.StringIO("y\n"), out) == "y"
+    assert out.getvalue() == "ASK: Start the mission? [y/N]\n"
+    assert ask_line("At base: unload 3 kg, then press Enter. ", io.StringIO("\n"), io.StringIO()) == ""
+    with pytest.raises(KeyboardInterrupt):
+        ask_line("At job A: ...", io.StringIO(""), io.StringIO())
+
+
+def test_legs_are_rehearsed_up_front_only_after_the_twin_refused_a_route(url, tmp_path):
+    class Watched(RefusesOnce):
+        def __init__(self, url):
+            super().__init__(url)
+            self.rehearse_flags = []
+
+        def plan_mission(self, start, jobs, **options):
+            self.rehearse_flags.append(options.get("rehearse"))
+            return super().plan_mission(start, jobs, **options)
+
+    twin, rover = Watched(url), FakeRover()
+    run, _ = runner(twin, rover, Operator(rover, "y"), tmp_path)
+    outcome = run.run()
+    assert outcome.completed, outcome.reason
+    assert twin.rehearse_flags == [False, True]          # flown leg by leg; the replan goes around the refusal
+    assert "legs planned, not rehearsed" in log(tmp_path)[0]["plan"]["reason"]
+
+
+def test_a_live_pose_that_pauses_during_a_drive_does_not_end_the_mission(url, tmp_path):
+    twin, rover = TwinClient(url), FakeRover()
+
+    def pose():                              # one gap, a few seconds into the first drive
+        if 6.0 <= rover.t < 9.0:
+            raise RuntimeError("no fresh live pose from the twin")
+        return rover.pose
+
+    driver = Driver(twin, rover, tmp_path / "drive.jsonl", pose=pose, clock=lambda: rover.t, sleep=rover.sleep)
+    run = MissionRunner(twin, driver, {"jobs": JOBS, "sol_limit_min": None}, ask=Operator(rover, "y"),
+                        say=lambda line: None, clock=lambda: rover.t, log=tmp_path / "mission.jsonl")
+    outcome = run.run()
+    assert outcome.completed, outcome.reason
+    assert sorted(outcome.account.done) == ["A", "B", "C"]

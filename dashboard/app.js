@@ -16,6 +16,13 @@ let motionWasRunning = false;         // to say how a scan or drive ended
 let cameraTurns = Number(localStorage.getItem("rt_camera_turns")) || 0;   // quarter turns clockwise
 let cameraPan = null;                 // the rover's camera pan motor: /api/camera/pan, or null
 const PAN_REFRESH_MS = 1000;
+const MISSION_STORE = "rt_mission";
+let missionJobs = [];                 // the jobs in the mission box, drawn on the map
+let missionPlan = null;               // the last /api/mission/plan
+let missionPlanMtime = null;
+let missionLog = [];                  // the last mission's lines, kept after a drive or scan
+let liveRoute = null;                 // the route the driver is flying now: /api/route
+let liveRouteMtime = null;
 
 /* ---------- helpers ---------- */
 
@@ -121,6 +128,7 @@ function drawMap(live) {
   const [sx, sy] = at(0, 0);                                  // where the map was anchored
   ctx.strokeStyle = "#f2b84b"; ctx.lineWidth = 1.5;
   ctx.beginPath(); ctx.moveTo(sx - 6, sy); ctx.lineTo(sx + 6, sy); ctx.moveTo(sx, sy - 6); ctx.lineTo(sx, sy + 6); ctx.stroke();
+  drawMission(ctx, at);
   if (!live || !rover) return;
   const [hl, hw] = rover.footprint_half_m;
   const yaw = live.yaw_deg * Math.PI / 180, c = Math.cos(yaw), s = Math.sin(yaw);
@@ -131,6 +139,37 @@ function drawMap(live) {
   ctx.closePath(); ctx.stroke();
   const [cx, cy] = at(live.x, live.y), [fx, fy] = corner(hl + 0.15, 0);
   ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(fx, fy); ctx.stroke();
+}
+
+// The planned route's legs, dashed, and every job in the mission box, labelled.
+function drawMission(ctx, at) {
+  ctx.save();
+  ctx.strokeStyle = "#f2b84b"; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+  for (const leg of (missionPlan && missionPlan.legs) || []) {
+    const points = (leg.waypoints || []).map((p) => at(p.x, p.y));
+    if (points.length < 2) continue;
+    ctx.beginPath(); points.forEach((p, n) => n ? ctx.lineTo(...p) : ctx.moveTo(...p)); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  if (liveRoute && (liveRoute.waypoints || []).length > 1) {   // what the driver is flying now, solid
+    ctx.globalAlpha = liveRoute.active ? 1.0 : 0.45;
+    ctx.strokeStyle = "#4dd8ff"; ctx.lineWidth = 3;
+    const points = liveRoute.waypoints.map((p) => at(p.x, p.y));
+    ctx.beginPath(); points.forEach((p, n) => n ? ctx.lineTo(...p) : ctx.moveTo(...p)); ctx.stroke();
+    const [gx, gy] = at(liveRoute.goal[0], liveRoute.goal[1]);
+    ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(gx, gy, 9, 0, 2 * Math.PI); ctx.stroke();
+    ctx.globalAlpha = 1.0;
+  }
+  const done = new Set(((missionPlan && missionPlan.order) || []).map(String));
+  ctx.font = "600 12px -apple-system, Segoe UI, sans-serif"; ctx.textBaseline = "middle";
+  for (const job of missionJobs) {
+    const [px, py] = at(job.x, job.y);
+    ctx.fillStyle = !missionPlan || done.has(String(job.id)) ? "#f2b84b" : "#8b93a1";
+    ctx.beginPath(); ctx.arc(px, py, 5, 0, 2 * Math.PI); ctx.fill();
+    ctx.lineWidth = 3; ctx.strokeStyle = "#05070a"; ctx.strokeText(String(job.id), px + 8, py);
+    ctx.fillText(String(job.id), px + 8, py);
+  }
+  ctx.restore();
 }
 
 /* ---------- live views ---------- */
@@ -178,6 +217,90 @@ async function refreshView(name) {
   }
 }
 
+/* ---------- mission ---------- */
+
+// The mission in the box, or null with the box marked when it is not one.
+function readMission() {
+  const box = $("mission-json");
+  let mission = null;
+  try {
+    const parsed = JSON.parse(box.value);
+    if (parsed && Array.isArray(parsed.jobs)) mission = parsed;
+  } catch (_) { /* typed half-way */ }
+  box.classList.toggle("invalid", box.value.trim() !== "" && !mission);
+  missionJobs = mission ? mission.jobs.filter((j) => j && isFinite(j.x) && isFinite(j.y)) : [];
+  return mission;
+}
+
+const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+function renderPlan(plan) {
+  const el = $("mission-plan");
+  if (!plan) { el.innerHTML = `<p class="hint">No mission planned yet.</p>`; return; }
+  if (!plan.approved) {
+    el.innerHTML = `<div class="plan-head refused">Refused: ${escapeHtml(plan.reason || plan.failure_type || "")}</div>`;
+    return;
+  }
+  const legs = (plan.legs || []).map((leg) => `<tr><td>${escapeHtml(leg.from)} &rarr; ${escapeHtml(leg.to)}</td>` +
+    `<td>${fmt(leg.length_m)} m</td><td>~${fmt(leg.time_min, 1)} min</td><td>${(leg.plans || []).length}</td></tr>`).join("");
+  const left = (plan.jobs || []).filter((j) => j.status !== "delivered").map((j) =>
+    `${escapeHtml(j.id)} (${escapeHtml(j.unreachable || (j.reasons || []).join(", ") || j.status)})`);
+  el.innerHTML = `<div class="plan-head">${escapeHtml(plan.reason)}</div>` +
+    `<div class="stops">${(plan.route || []).map(escapeHtml).join(" &rarr; ")}</div>` +
+    `<table><thead><tr><th>Leg</th><th>Length</th><th>Time</th><th>Plans</th></tr></thead><tbody>${legs}</tbody></table>` +
+    (left.length ? `<div class="left-out">Not done: ${left.join("; ")}</div>` : "");
+}
+
+async function refreshRoute(mtime) {
+  if (mtime === liveRouteMtime) return;
+  liveRouteMtime = mtime;
+  try { liveRoute = mtime === null ? null : await api("/api/route"); }
+  catch (_) { liveRoute = null; }
+  const el = $("mission-now");
+  if (!liveRoute) { el.hidden = true; return; }
+  el.hidden = false;
+  el.classList.toggle("done", !liveRoute.active);
+  const to = liveRoute.goal.map((v) => fmt(v)).join(", ");
+  el.textContent = `${liveRoute.active ? "Driving" : "Last drive"} to (${to}), route ${liveRoute.routes || 0}: ${liveRoute.status || ""}`;
+  if (status) drawMap(status.observation && status.observation.live_pose);
+}
+
+async function refreshPlan(mtime) {
+  if (mtime === missionPlanMtime) return;
+  missionPlanMtime = mtime;
+  try { missionPlan = mtime === null ? null : await api("/api/mission/plan"); }
+  catch (_) { missionPlan = null; }
+  renderPlan(missionPlan);
+}
+
+// The answers a question takes, from how the mission tool words it.
+function answersFor(prompt) {
+  if (/\[y\/N\]/.test(prompt)) return [["Yes", "y", "primary"], ["No", "n", ""]];
+  if (/type skip/.test(prompt)) return [["Done", "", "primary"], ["Skip job", "skip", ""]];
+  return [["Done", "", "primary"]];
+}
+
+let shownPrompt = null;
+function renderPrompt(prompt) {
+  if (prompt === shownPrompt) return;
+  shownPrompt = prompt;
+  $("mission-prompt").hidden = !prompt;
+  if (!prompt) return;
+  $("mission-prompt-text").textContent = prompt;
+  const row = $("mission-prompt-buttons");
+  row.innerHTML = "";
+  for (const [label, answer, cls] of answersFor(prompt)) {
+    const button = document.createElement("button");
+    button.textContent = label;
+    if (cls) button.className = cls;
+    button.addEventListener("click", () => withButton(button, async () => {
+      await post("/api/mission/answer", { answer });
+      renderPrompt(null);
+    }));
+    row.appendChild(button);
+  }
+}
+
 /* ---------- status ---------- */
 
 const pill = (label, cls = "") => `<span class="pill ${cls}"><span class="dot"></span>${label}</span>`;
@@ -191,6 +314,7 @@ function render(s) {
     obs ? (obs.mapper_connected ? pill("mapper connected", "ok") : pill("no mapper", "warn")) : "",
     obs ? (fresh ? pill("live pose", "ok") : pill(live ? "pose stale" : "no pose yet", "warn")) : "",
     s.motion_job.running ? pill(armed() ? "rover moving" : "rehearsing", "ok") : "",
+    s.motion_job.prompt ? pill("mission is asking you", "warn") : "",
     armed() ? pill("ARMED", "danger") : "",
   ].join("");
   $("stats-row").innerHTML = [
@@ -204,11 +328,17 @@ function render(s) {
   ].join("");
   $("twin-start").disabled = s.twin_job.running;
   $("twin-stop").disabled = !s.twin_job.running;
-  $("scan-start").disabled = $("drive-start").disabled = s.motion_job.running || !obs;
+  $("scan-start").disabled = $("drive-start").disabled = $("mission-start").disabled = s.motion_job.running || !obs;
+  $("mission-start").textContent = armed() ? "Plan & fly mission" : "Plan mission";
   $("camera-forward").disabled = s.motion_job.running || !armed() || !cameraPan;
   $("map-clear").disabled = $("tracking-reset").disabled = s.motion_job.running || !(obs && obs.mapper_connected);
   setLog($("twin-log"), s.twin_job.log);
   setLog($("motion-log"), s.motion_job.log);
+  if (s.motion_job.kind === "mission") missionLog = s.motion_job.log;
+  setLog($("mission-log"), missionLog);
+  renderPrompt(s.motion_job.kind === "mission" ? s.motion_job.prompt : null);
+  refreshPlan(s.mission_plan_mtime);
+  refreshRoute(s.route_mtime === undefined ? null : s.route_mtime);
   if (motionWasRunning && !s.motion_job.running) {
     const last = s.motion_job.log[s.motion_job.log.length - 1] || "finished";
     const failed = s.motion_job.returncode !== 0 || /stopped:|refused/.test(last);
@@ -273,9 +403,36 @@ function wire() {
     await post("/api/tracking/reset"); grid = null; mapVersion = null;
     toast("Tracking reset sent: hold the rover still until the live pose comes back", "ok", 8000);
   }));
-  $("motion-stop").addEventListener("click", (e) => withButton(e.target, async () => {
-    await post("/api/motion/stop", { rover_ip: $("rover-ip").value.trim() }); toast("STOP sent", "ok");
+  for (const id of ["motion-stop", "mission-stop"]) {
+    $(id).addEventListener("click", (e) => withButton(e.target, async () => {
+      await post("/api/motion/stop", { rover_ip: $("rover-ip").value.trim() }); toast("STOP sent", "ok");
+    }));
+  }
+  $("mission-start").addEventListener("click", (e) => withButton(e.target, async () => {
+    const mission = readMission();
+    if (!mission) throw new Error("the mission box is not a mission: JSON with a \"jobs\" list");
+    await post("/api/mission/start", motionBody({ mission }));
+    toast(armed() ? "Mission: planning from the live pose; it asks before the rover moves"
+                  : "Mission: planning and rehearsing only", "ok");
   }));
+  $("mission-example").addEventListener("click", (e) => withButton(e.target, async () => {
+    const box = $("mission-json");
+    if (box.value.trim() && !confirm("Replace the mission in the box with the lab example?")) return;
+    box.value = JSON.stringify(await api("/api/mission/example"), null, 1);
+    localStorage.setItem(MISSION_STORE, box.value);
+    readMission();
+  }));
+  $("mission-json").addEventListener("input", () => {
+    try { localStorage.setItem(MISSION_STORE, $("mission-json").value); } catch (_) { /* full or blocked */ }
+    readMission();
+    if (status) drawMap(status.observation && status.observation.live_pose);
+  });
+  try { $("mission-json").value = localStorage.getItem(MISSION_STORE) || ""; } catch (_) { /* blocked */ }
+  if (!$("mission-json").value.trim()) {             // first visit: start from the lab example
+    api("/api/mission/example").then((m) => { $("mission-json").value = JSON.stringify(m, null, 1); readMission(); })
+      .catch(() => { /* no example */ });
+  }
+  readMission();
   $("arm-toggle").addEventListener("change", () => {
     document.body.classList.toggle("armed", armed());
     $("arm-label").textContent = armed()

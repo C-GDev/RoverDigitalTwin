@@ -18,16 +18,21 @@ turn_pivot_right_m = [0.0, 0.0]
 
 [mount]
 # The iPhone sits in the clamp on top of the pan motor on the rover's second
-# level: the quaternion points the phone camera along the driving direction,
-# 0.01 m behind the rover centre and 0.55 m above the ground under it (from
-# Team 1's CAD: the front of the clamp, 0.455 m above the bottom of the body,
-# which rides 0.094 m above the floor; re-measure from a recording, as the
-# floor's distance below the camera, once the phone is in it), so the floor
-# at the start is z = 0 and map heights are heights above the floor. Only the
-# camera's heading on the rover comes from the quaternion: its tilt and roll
-# are measured when the map anchors, with the rover standing level, so the
-# phone may point down at the floor.
-translation_m = [0.0, 0.01, 0.55]
+# level: the quaternion points the phone camera along the driving direction.
+# The clamp's pan axis is 0.01 m behind the rover centre, 0.55 m above the
+# ground under it (Team 1's CAD: the front of the clamp, 0.455 m above the
+# bottom of the body, which rides 0.094 m above the floor; confirmed on the
+# rover 28 Nov). The camera lens is off that axis: the 28 Nov 360 scan
+# (runs/20261128-130337) drew the rover centre round a 9.3 cm circle while
+# the rover stood still. The lens offset that keeps the pan axis still
+# through that scan (to 1.0 cm rms) is 0.072 m ahead of the axis and 0.044 m
+# to its left with the camera forward, so 0.062 m ahead of the rover centre.
+# Translation is in the rover's body axes (x left, -y forward, z up). Check
+# it with the next scan: the centre should stay within ~1-2 cm. The floor at the start is z = 0 and
+# map heights are heights above the floor. Only the camera's heading on the
+# rover comes from the quaternion: its tilt and roll are measured when the
+# map anchors, with the rover standing level, so the phone may point down.
+translation_m = [0.044, -0.062, 0.55]
 quaternion_wxyz = [0.0, 0.0, 0.7071067811865475, 0.7071067811865476]
 
 [run]

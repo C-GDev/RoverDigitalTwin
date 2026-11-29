@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Iterator
 
-from rover_twin.phone.protocol import LENGTH, Arrival, Event, Msg, ProtocolError, encode, read_frame
+from rover_twin.phone.protocol import LENGTH, Arrival, Event, Message, Msg, ProtocolError, encode, read_frame
 from rover_twin.phone.recording import Recorder
 
 
@@ -52,10 +52,11 @@ class PhoneLink:
             except OSError:
                 return False
 
-    def inject(self, kind: Msg) -> None:
-        """Put a host event into the phone stream, recorded with it, so the
-        mapper handles it in order with the frames and a replay does too."""
-        arrival = Arrival(time.monotonic(), encode(Event(kind))[LENGTH.size:])
+    def inject(self, kind: Msg | Message) -> None:
+        """Put a host event (or message) into the phone stream, recorded with
+        it, so the mapper handles it in order with the frames and a replay does too."""
+        message = Event(kind) if isinstance(kind, Msg) else kind
+        arrival = Arrival(time.monotonic(), encode(message)[LENGTH.size:])
         if self._recorder is not None:
             self._recorder.write(arrival)
         self._queue.put(arrival)

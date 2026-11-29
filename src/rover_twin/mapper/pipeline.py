@@ -14,8 +14,13 @@ and say whether ARKit is tracking: while it is not, frames are neither fused nor
 published as the live pose, which then ages until the drive loop stops the
 rover. When the graph moves or the anchor changes (the first one, or Reset
 Position), the keyframe buffer is re-fused at the corrected poses and the
-twin gets the rebuilt terrain: the map moves instead of being lost. Mapping
-never pauses.
+twin gets the rebuilt terrain: the map moves instead of being lost. A
+re-fuse holds everything else up (seconds, in a long session), live pose
+included, and the drive loop stops a rover whose pose is late; so a closure
+found while the camera moves (a turn sees what was mapped before) waits until
+it has been still for ``STILL_S``: the rover stops between commands. Until
+then frames are fused at their corrected poses into the map as it was, and
+the live pose carries the correction. Mapping never pauses.
 """
 
 from __future__ import annotations
@@ -39,14 +44,15 @@ from rover_twin.mapping.keyframes import Keyframe, KeyframeBuffer
 from rover_twin.mapping.occupancy import OccupancyGrid
 from rover_twin.mapping.tsdf import Mesh, Tsdf
 from rover_twin.metrics.latency import Stopwatch
-from rover_twin.phone.protocol import (TRACKING_NORMAL, Arrival, Event, Msg, PhonePose, ProtocolError, RgbdFrame,
-                                       decode)
+from rover_twin.phone.protocol import (TRACKING_NORMAL, Arrival, Event, MountYaw, Msg, PhonePose, ProtocolError,
+                                       RgbdFrame, decode)
 from rover_twin.pose.alignment import Alignment
 from rover_twin.pose.graph import PoseGraph
 
 SAMPLE_STRIDE = 8     # pixel stride of the per-frame surface samples kept for the seam metric
 GRAPH_STRIDE = 4      # pixel stride of a keyframe's surface for registration
 REFUSE_M, REFUSE_DEG = 0.01, 0.2    # re-fuse when a closure moves or lifts any keyframe this much
+STILL_S, STILL_M, STILL_DEG = 1.0, 0.01, 1.0   # a camera this still this long: a re-fuse waiting on it runs
 # Around the footprint, still too close for the camera to see ground: it is the
 # rover. The wheels reach 0.325 m ahead of and behind its centre, past the
 # footprint, and the phone sees the front ones' faces there, with noise.
@@ -86,6 +92,7 @@ class Mapper:
         self.occupancy = OccupancyGrid(cfg.occupancy) if cfg.occupancy.enabled else None
         self.graph = PoseGraph()
         self.track: list[Tracked] = []
+        self._refuse_due = False          # a closure moved the graph while the camera was moving
         # Cells the live map saw gone: each in its keyframe's ARKit frame (x, y,
         # ground), with the keyframe and the phone time, so a rebuild puts it
         # where that keyframe's corrected pose now does.
@@ -128,6 +135,9 @@ class Mapper:
         elif isinstance(message, Event) and message.kind == Msg.REALIGN:
             self.watch.count("realign")
             self.alignment.reset()
+        elif isinstance(message, MountYaw):
+            self.watch.count("mount_yaw")
+            self._turn_mount(message.deg)
         elif isinstance(message, Event) and message.kind == Msg.CLEAR_MAP:
             self.watch.count("map_clears")
             self._clear(arrival.t, keep_anchor=True)
@@ -158,7 +168,14 @@ class Mapper:
         node = len(self.graph.estimate) - 1
         samples = frames.backproject(depth, frame.depth_intrinsics, SAMPLE_STRIDE).astype(np.float32)
         self.track.append(Tracked(frame.t_phone, T_A_C, node, samples))
+        if moved and not self._still():
+            self._refuse_due = True
+            self.watch.count("refuses_deferred")
+            moved = False
+        elif self._refuse_due and self._still():
+            moved = True
         if moved:
+            self._refuse_due = False
             self._refuse(t)
             self._occupy(keyframe, self._world(T_A_C, node), node)    # this frame too, at its corrected pose
             if changed := self._occupancy_tiles():
@@ -258,7 +275,8 @@ class Mapper:
         rover = frames.rover_pose(T_W_C, self.mount)
         ground_z = self._ground_z(T_W_C)
         on_floor = abs(ground_z - self.cfg.start.z_m) < self.cfg.elevation.step_m
-        return self.grid.infer_footprint((rover.x, rover.y), ground_z if on_floor else None)
+        return (self.grid.infer_footprint((rover.x, rover.y), ground_z if on_floor else None)
+                | self.grid.infer_blind_band((rover.x, rover.y)))
 
     def _anchored(self, T_A_C: np.ndarray) -> None:
         """Every rover pose from here on uses the mount as measured at the anchor."""
@@ -267,6 +285,31 @@ class Mapper:
         pitch, roll = math.degrees(math.asin(-R[2, 2])), math.degrees(math.asin(R[2, 0]))
         self.watch.values["mount_pitch_deg"], self.watch.values["mount_roll_deg"] = round(pitch, 2), round(roll, 2)
         print(f"mapper: map anchored; phone tilted {pitch:.1f} deg down, {roll:.1f} deg roll", flush=True)
+
+    def _still(self) -> bool:
+        """Whether the camera has held still for the last ``STILL_S``."""
+        if not self.track or self.track[-1].t_phone - self.track[0].t_phone < STILL_S:
+            return False
+        now = self.track[-1]
+        for f in reversed(self.track):
+            d = frames.rigid_inverse(f.T_A_C) @ now.T_A_C
+            angle = math.degrees(math.acos(max(-1.0, min(1.0, (np.trace(d[:3, :3]) - 1.0) / 2.0))))
+            if np.linalg.norm(d[:3, 3]) > STILL_M or angle > STILL_DEG:
+                return False
+            if now.t_phone - f.t_phone >= STILL_S:
+                return True
+        return False
+
+    def _turn_mount(self, deg: float) -> None:
+        """The camera is ``deg`` left of where the mount had it: rover poses
+        read that much less from here on, and so does the mount a later
+        anchoring measures from. The map does not move: it is fused from the
+        camera's own poses."""
+        self.mount = self.mount.turned(deg)
+        self.alignment.configured = self.alignment.configured.turned(deg)
+        self.alignment.mount = self.alignment.mount.turned(deg)
+        self._last_motion = None
+        print(f"mapper: camera heading on the rover corrected by {deg:+.2f} deg", flush=True)
 
     def _ground_z(self, T_W_C: np.ndarray) -> float:
         """The ground under the rover: the rover frame's origin is on it."""
@@ -316,6 +359,7 @@ class Mapper:
         self.keyframes = KeyframeBuffer(self.cfg.keyframes)
         self.graph = PoseGraph()
         self.track.clear()
+        self._refuse_due = False
         self._gone_at.clear()
         self._veto()
         if self.occupancy is not None:
@@ -481,6 +525,9 @@ class Mapper:
 
     def snapshot(self) -> None:
         """Write the run's outputs, expressed at the final anchor and poses."""
+        if self._refuse_due:
+            self._refuse_due = False
+            self._refuse(self.clock())
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.watch.write(self.run_dir / "metrics.json")
         if self.alignment.T_W_A is None or not self.track:

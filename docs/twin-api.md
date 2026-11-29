@@ -256,18 +256,20 @@ legs = twin.route_costs([(0.0, 0.0), (2.4, 0.0), (0.0, 1.0)])["length_m"]
 
 To drive to a goal, `python -m rover_twin.ops.drive --to X Y [YAW_DEG]`
 plans and rehearses the route (offline: add `--start X Y YAW_DEG`). Armed
-(`--arm --rover-ip IP`), it flies the route's first plan, then plans again
-from the live pose, until the rover is within the goal tolerance; a route
-the twin refuses stops it before anything moves.
+(`--arm --rover-ip IP`), it plans the route without rehearsing it whole,
+flies its first plan with each command rehearsed just before it is sent, then
+plans again from the live pose, until the rover is within the goal tolerance.
+A route the twin refuses stops it before anything moves; a refused command is
+planned around once from where the rover is, and stops the drive if refused again.
 
 To fly a plan, save `{"commands": [...], "goal": {...}}` (goal optional)
 and use `python -m rover_twin.ops.drive plan.json`. It rehearses only unless
 `--arm --rover-ip IP` is supplied. Offline rehearsal needs `--start X Y YAW_DEG`.
-An armed drive uses fresh live poses and rehearses the remaining plan before
-each command; refusal stops execution so your software can replan. Without a
-goal, each rehearsal's goal is where the remaining commands end from the live
-pose then, so drift during one command does not refuse the next: give a goal
-when where the rover ends up matters. A plan with `"rehearse": false` is
+An armed drive uses fresh live poses and rehearses each command on its own
+just before sending it; refusal stops execution so your software can replan.
+Each rehearsal's goal is where that command ends from the live pose then, so
+drift during one command does not refuse the next; a plan's goal is checked
+on its last command: give one when where the rover ends up matters. A plan with `"rehearse": false` is
 flown without rehearsing (turns in place the twin cannot judge well), still stopping each
 command on the live pose.
 `--level 1|2|3` sets real wheel speed (default 1), independently of simulated speed.

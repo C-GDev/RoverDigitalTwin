@@ -10,11 +10,18 @@
 plan. Armed, the twin plans the mission from the rover's live pose, the
 operator confirms it, and the rover flies the schedule step by step:
 
-- drive: to the next stop on a route the twin plans and rehearses
-  (``Driver.go_to``, replanning the route from the live pose as it goes);
+- drive: to the next stop on a route the twin plans (``Driver.go_to``: each
+  command rehearsed just before it is sent, the route planned again from the
+  live pose after each corner);
 - dig: the rover waits at the job while the operator runs the drums, then
   answers Enter (done) or ``skip``;
 - unload and charge at base: the operator does them and answers Enter.
+
+Armed, the mission's legs are planned but not rehearsed up front (in Isaac
+that takes minutes); each is rehearsed command by command as it is flown,
+and a replan after the twin refused a route rehearses every leg, so the
+schedule goes around what it refused. Disarmed, every leg is rehearsed
+unless the file says ``"rehearse": false``.
 
 The mission keeps its own account: elapsed time from the clock, cargo and
 delivered kg from the operator's answers, and battery estimated from the
@@ -30,7 +37,9 @@ mission is planned again from that state and the live pose when:
 
 Base stays where the mission started (or the file's ``base``). Every step,
 plan and replan is logged to ``--log`` (JSON lines); every command to
-``--drive-log``.
+``--drive-log``; ``--out`` keeps the latest plan, armed or not. With
+``--prompts`` (the dashboard) each question is a line ``ASK: <question>``
+and its answer a line on stdin; stdin closing stops the rover.
 """
 
 from __future__ import annotations
@@ -38,6 +47,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,15 +88,18 @@ class MissionOutcome:
 
 class MissionRunner:
     def __init__(self, twin: TwinClient, driver: Driver, mission: dict, ask=input, say=print,
-                 clock=time.monotonic, log: Path | None = None) -> None:
+                 clock=time.monotonic, log: Path | None = None, out: Path | None = None) -> None:
         if not mission.get("jobs"):
             raise ValueError("a mission needs jobs")
         self.twin, self.driver, self.mission = twin, driver, dict(mission)
-        self.ask, self.say, self.clock, self.log = ask, say, clock, log
+        self.ask, self.say, self.clock, self.log, self.out = ask, say, clock, log, out
         self.jobs = {j["id"]: j for j in mission["jobs"]}
+        self.rehearse_legs = bool(self.mission.get("rehearse", False))   # up front; flying rehearses anyway
 
     def run(self) -> MissionOutcome:
-        pose = self.driver.pose()
+        pose = self.driver.wait_for_pose()
+        if pose is None:
+            return MissionOutcome(False, "no fresh live pose: is the phone mapping?", Account(0.0), 0)
         self.mission.setdefault("base", {"x": pose[0], "y": pose[1]})
         plan = self._plan(pose, None)
         self.rover = plan.get("assumptions", {}).get("rover", {})
@@ -109,8 +122,9 @@ class MissionRunner:
                 return MissionOutcome(False, why, account, replans)
             replans += 1
             self.say(f"replanning: {why}")
+            refused_route = why.startswith(REFUSED_ROUTE)
             try:
-                plan = self._replan(account)
+                plan = self._replan(account, rehearse=refused_route or self.rehearse_legs)
             except _Stop as stop:
                 return MissionOutcome(False, str(stop), account, replans)
             if plan is None:
@@ -123,22 +137,27 @@ class MissionRunner:
                                       account, replans)
             self.say(summary(plan))
 
-    def _plan(self, pose, account: Account | None) -> dict:
+    def _plan(self, pose, account: Account | None, rehearse: bool | None = None) -> dict:
         body = {k: v for k, v in self.mission.items() if k != "jobs"}
+        body["rehearse"] = self.rehearse_legs if rehearse is None else rehearse
         left = [j for j in self.mission["jobs"] if account is None
                 or j["id"] not in account.done + account.skipped]
         if account is not None:
             body["state"] = account.state()
         plan = self.twin.plan_mission(pose, left, **body)
         self._record("plan", pose=list(pose), plan=_brief(plan))
+        if self.out is not None:
+            self.out.write_text(json.dumps(plan, indent=1))
         return plan
 
-    def _replan(self, account: Account) -> dict | None:
+    def _replan(self, account: Account, rehearse: bool = False) -> dict | None:
         """The rest of the mission from the live pose; None once nothing is left
         to do (any cargo is brought home first)."""
-        pose = self.driver.pose()
+        pose = self.driver.wait_for_pose()
+        if pose is None:
+            raise _Stop("the live pose did not come back: the rover is stopped")
         if any(j not in account.done + account.skipped for j in self.jobs):
-            return self._plan(pose, account)
+            return self._plan(pose, account, rehearse)
         base = self.mission["base"]
         if math.hypot(pose[0] - base["x"], pose[1] - base["y"]) > self.twin.rover["goal_tolerance"][0]:
             failed = self._drive("BASE", (base["x"], base["y"]), account)
@@ -190,8 +209,9 @@ class MissionRunner:
         minutes = (self.clock() - t) / 60.0
         account.battery_wh -= self.rover.get("travel_power_w", 0.0) * minutes / 60.0
         self._tick(account)
+        pose = self.driver.wait_for_pose()          # None if the live pose is still gone
         self._record("drive", stop=stop, goal=list(goal), completed=outcome.completed, reason=outcome.reason,
-                     minutes=round(minutes, 3), pose=list(self.driver.pose()), account=account.state())
+                     minutes=round(minutes, 3), pose=None if pose is None else list(pose), account=account.state())
         return None if outcome.completed else outcome.reason
 
     def _dig(self, job_id: str, event: dict, account: Account) -> bool:
@@ -251,6 +271,18 @@ def _brief(plan: dict) -> dict:
                                      "total_time_min", "refused_legs")}
 
 
+def ask_line(prompt: str, stdin=None, stdout=None) -> str:
+    """Ask on one line and read the answer from the next line of stdin, for a
+    caller that is not a terminal. A closed stdin is Ctrl-C: the rover stops."""
+    stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
+    stdout.write(f"ASK: {prompt.strip()}\n")
+    stdout.flush()
+    line = stdin.readline()
+    if not line:
+        raise KeyboardInterrupt
+    return line.rstrip("\n")
+
+
 def _yes(answer: str) -> bool:
     return answer.strip().lower() in ("y", "yes")
 
@@ -266,9 +298,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--arm", action="store_true", help="move the real rover")
     parser.add_argument("--start", type=float, nargs=3, metavar=("X", "Y", "YAW_DEG"),
                         help="plan from this pose instead of the live one (not with --arm)")
-    parser.add_argument("--out", type=Path, help="save the plan (not armed)")
+    parser.add_argument("--out", type=Path, help="save the plan (armed: the latest plan)")
+    parser.add_argument("--prompts", action="store_true",
+                        help="ask on 'ASK: ' lines and read answers from stdin (the dashboard)")
     parser.add_argument("--log", type=Path, default=Path("mission_log.jsonl"))
     parser.add_argument("--drive-log", type=Path, default=Path("drive_log.jsonl"))
+    parser.add_argument("--route-out", type=Path, help="keep the route being driven here, as it changes")
     args = parser.parse_args(argv)
     if args.arm and args.start:
         parser.error("--start is for planning: an armed mission starts where the rover is")
@@ -289,9 +324,10 @@ def main(argv: list[str] | None = None) -> None:
         print("not armed: nothing was sent to the rover")
         return
     rover = Rover(args.rover_ip, args.level, name=args.rover_name)
-    driver = Driver(twin, rover, args.drive_log)
+    driver = Driver(twin, rover, args.drive_log, route_out=args.route_out)
     try:
-        outcome = MissionRunner(twin, driver, mission, log=args.log).run()
+        outcome = MissionRunner(twin, driver, mission, ask=ask_line if args.prompts else input,
+                                log=args.log, out=args.out).run()
     except KeyboardInterrupt:
         rover.stop()
         raise SystemExit("stopped by Ctrl-C")

@@ -31,10 +31,17 @@ from rover_twin.link.server import LinkServer
 from rover_twin.mapper.pipeline import Mapper
 from rover_twin.mapping.tsdf import NvbloxTsdf
 from rover_twin.phone import recording
-from rover_twin.phone.protocol import Msg
+from rover_twin.phone.protocol import MountYaw, Msg
+
+MAX_MOUNT_YAW_DEG = 10.0      # more is not the pan motor's play: the rover moved, or the camera was turned by hand
 from rover_twin.phone.receiver import PhoneLink
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[3] / "config" / "rover_twin.toml"
+
+
+def _interrupt_once(signum, frame) -> None:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    raise KeyboardInterrupt
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -47,7 +54,10 @@ def main(argv: list[str] | None = None) -> None:
     # A background job of a non-interactive shell (rover_twin.sh) starts with
     # SIGINT ignored, and Python then never installs its own handler: the
     # mapper would outlive its stop and keep the phone and twin ports.
-    signal.signal(signal.SIGINT, signal.default_int_handler)
+    # Stopping sends SIGINT twice (the dashboard to the whole group, then
+    # rover_twin.sh to the mapper): the second must not cut the run's outputs
+    # short while they are written, so only the first interrupts.
+    signal.signal(signal.SIGINT, _interrupt_once)
 
     cfg = config.load(args.config)
     run_dir = args.run_dir or Path(cfg.run.root) / time.strftime("%Y%m%d-%H%M%S")
@@ -81,8 +91,9 @@ def main(argv: list[str] | None = None) -> None:
 def serve_control(phone: PhoneLink, port: int,
                   camera: Callable[[], tuple[bytes, float] | None] = lambda: None) -> ThreadingHTTPServer:
     """Scan start/stop and tracking reset for the dashboard, 409 when no phone
-    is connected; map clear, which needs no phone; and the latest colour
-    image, 404 before the first. Its age (s) is ``X-Age-S``."""
+    is connected; map clear and ``/mount/yaw`` (``{"deg": d}``: the camera
+    came back from a scan ``d`` deg left of where it was), which need no phone;
+    and the latest colour image, 404 before the first. Its age (s) is ``X-Age-S``."""
     controls = {"/scan/start": Msg.START_SCAN, "/scan/stop": Msg.STOP_SCAN, "/tracking/reset": Msg.RESET_TRACKING}
 
     class Handler(BaseHTTPRequestHandler):
@@ -98,6 +109,18 @@ def serve_control(phone: PhoneLink, port: int,
             kind = controls.get(self.path)
             if self.path == "/map/clear":
                 phone.inject(Msg.CLEAR_MAP)
+                self._reply(200, {"ok": True})
+            elif self.path == "/mount/yaw":
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+                    deg = float(body["deg"])
+                except (ValueError, KeyError, TypeError):
+                    self._reply(400, {"error": 'send {"deg": <degrees, positive left>}'})
+                    return
+                if not abs(deg) <= MAX_MOUNT_YAW_DEG:
+                    self._reply(400, {"error": f"a mount correction is at most {MAX_MOUNT_YAW_DEG:g} deg"})
+                    return
+                phone.inject(MountYaw(deg))
                 self._reply(200, {"ok": True})
             elif kind is None:
                 self._reply(404, {"error": "not_found"})

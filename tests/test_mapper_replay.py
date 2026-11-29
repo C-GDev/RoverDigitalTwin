@@ -383,3 +383,76 @@ def test_with_the_occupancy_the_mesh_loses_someone_who_left_and_keeps_the_rest(s
     for arrival in replay[replay.index(arrival) + 1:]:
         mapper.process(arrival)
     assert shown() == {"floor", "wall", "unseen"}
+
+
+def test_a_mount_correction_turns_the_live_pose_and_not_the_map(scan, tmp_path):
+    log = scan("drive")
+    link = CollectingLink()
+    mapper = map_scan(log, tmp_path, link)
+    before = [m for m in link.sent if isinstance(m, LivePose)][-1]
+    tiles = dict(mapper.grid.tiles)
+    frame = next(a for a in reversed(list(recording.replay(log, speed=0)))
+                 if isinstance(protocol.decode(a.payload), protocol.RgbdFrame))
+    mapper.process(Arrival(1.0, protocol.encode(protocol.MountYaw(1.5))[protocol.LENGTH.size:]))
+    mapper.process(frame)                        # the same camera pose again
+    after = [m for m in link.sent if isinstance(m, LivePose)][-1]
+    assert after is not before
+    assert frames.wrap_deg(after.pose.yaw_deg - before.pose.yaw_deg) == pytest.approx(-1.5, abs=0.05)
+    assert (after.pose.x, after.pose.y) == pytest.approx((before.pose.x, before.pose.y), abs=0.005)
+    assert set(mapper.grid.tiles) >= set(tiles)  # the map stays where it was
+    assert mapper.watch.counts["mount_yaw"] == 1
+
+
+def test_a_closure_found_while_moving_is_re_fused_once_the_camera_holds_still(scan, tmp_path):
+    from dataclasses import replace as changed
+    log = scan("loop", yaw_drift_deg_s=0.1, z_drift_m_s=0.001)
+    mapper = Mapper(TEST_CONFIG, FakeTsdf(), CollectingLink(), tmp_path)
+    refuse, still_at = mapper._refuse, []
+
+    def watched(t):                                   # the anchoring's first, then the closures'
+        still_at.append(mapper._still())
+        refuse(t)
+
+    mapper._refuse = watched
+    arrivals = [a for a in recording.replay(log, speed=0)
+                if not (isinstance(m := protocol.decode(a.payload), Event) and m.kind == Msg.FINALIZE)]
+    for arrival in arrivals:
+        mapper.process(arrival)
+    assert mapper.graph.closures and mapper.watch.counts["refuses_deferred"] > 0
+    assert len(still_at) == 1 and mapper._refuse_due         # only the anchoring's: none mid-turn
+    last = next(m for m in (protocol.decode(a.payload) for a in reversed(arrivals))
+                if isinstance(m, protocol.RgbdFrame))
+    for k in range(1, 9):                             # the rover stops: 1.6 s of the same view
+        frame = changed(last, t_phone=last.t_phone + 0.2 * k)
+        mapper.process(Arrival(100.0 + k, protocol.encode(frame)[protocol.LENGTH.size:]))
+    assert still_at[1:] == [True] and not mapper._refuse_due
+
+
+def test_a_second_stop_signal_does_not_cut_the_runs_outputs_short(scan, tmp_path, monkeypatch):
+    import os
+    import signal
+    log = scan("drive")
+    cfg = tmp_path / "rover_twin.toml"
+    cfg.write_text(mapper_main.DEFAULT_CONFIG.read_text() + "\n[link]\nport = 0\n")
+    monkeypatch.setattr(mapper_main, "NvbloxTsdf", lambda *a, **k: FakeTsdf())
+    process, snapshot, seen = Mapper.process, Mapper.snapshot, {"n": 0}
+
+    def stopped_mid_run(self, arrival):          # the dashboard's SIGINT, part way through
+        seen["n"] += 1
+        if seen["n"] == 40:
+            os.kill(os.getpid(), signal.SIGINT)
+        process(self, arrival)
+
+    def stopped_again(self):                     # rover_twin.sh's, while the outputs are written
+        os.kill(os.getpid(), signal.SIGINT)
+        snapshot(self)
+
+    monkeypatch.setattr(Mapper, "process", stopped_mid_run)
+    monkeypatch.setattr(Mapper, "snapshot", stopped_again)
+    run = tmp_path / "run"
+    try:
+        mapper_main.main(["--config", str(cfg), "--replay", str(log), "--speed", "0", "--run-dir", str(run)])
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    assert seen["n"] == 40                       # the first stopped it
+    assert (run / "metrics.json").is_file() and (run / "trajectory.jsonl").is_file()   # the second did not

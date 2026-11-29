@@ -291,3 +291,25 @@ def test_twin_tracks_the_mapper_and_validates_on_its_terrain(scan, tmp_path):
     twin.write_metrics(tmp_path / "twin_metrics.json")
     metrics = json.loads((tmp_path / "twin_metrics.json").read_text())
     assert metrics["latency_ms"]["collider_live"]["n"] > 0
+
+
+def test_the_live_pose_stays_fresh_while_a_job_holds_the_loop(scan, tmp_path):
+    from pxr import Usd
+
+    server = LinkServer("127.0.0.1", 0)
+    link = LinkClient("127.0.0.1", server.port)
+    twin = Twin(CFG, FakeRover(), StageTerrain(Usd.Stage.CreateInMemory()), link)
+    try:
+        deadline = time.monotonic() + 10.0
+        while not server.connected and time.monotonic() < deadline:
+            time.sleep(0.01)
+        mapper = map_scan(scan("drive"), tmp_path, link=server)      # the loop never ticks: a long rehearsal
+        last = mapper.track[-1].t_phone
+        while (link.latest_pose is None or link.latest_pose.t_phone != last) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        live = twin.observation()["live_pose"]
+        assert twin.live is None                                      # nothing applied to the stage yet
+        assert live["x"] == pytest.approx(1.6, abs=1e-6) and live["age_s"] < 1.0
+    finally:
+        link.close()
+        server.close()
