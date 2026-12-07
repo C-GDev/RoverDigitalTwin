@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import signal
 import threading
@@ -30,6 +31,7 @@ from rover_twin import config
 from rover_twin.link.server import LinkServer
 from rover_twin.mapper.pipeline import Mapper
 from rover_twin.mapping.tsdf import NvbloxTsdf
+from rover_twin.ops import battery
 from rover_twin.phone import recording
 from rover_twin.phone.protocol import MountYaw, Msg
 
@@ -85,7 +87,23 @@ def main(argv: list[str] | None = None) -> None:
         for closable in (phone, recorder, link):
             if closable is not None:
                 closable.close()
+    if not args.replay:
+        save_battery(run_dir, os.environ.get("ROVER_IP", "").strip())
     print(f"mapper: outputs in {run_dir}", flush=True)
+
+
+def save_battery(run_dir: Path, rover_ip: str) -> None:
+    """The rover's battery log for this run into ``battery.csv``; a failure only says how to fetch it later."""
+    later = f"python -m rover_twin.ops.battery {run_dir} --rover-ip <ip>"
+    if not rover_ip:
+        print(f"mapper: no ROVER_IP, so no battery.csv; fetch it later with {later}", flush=True)
+        return
+    try:
+        path, ok, errors = battery.save(run_dir, rover_ip)
+    except battery.BatteryError as exc:
+        print(f"mapper: no battery.csv ({exc}); fetch it later with {later}", flush=True)
+        return
+    print(f"mapper: {path}: {battery.summary(ok, errors)}", flush=True)
 
 
 def serve_control(phone: PhoneLink, port: int,

@@ -192,6 +192,21 @@ mapper outputs under `runs/<time>/`; the twin adds `twin_metrics.json`.
 Drive timing logs go to `runs/drive_log.jsonl` from the dashboard, or
 `drive_log.jsonl` from the CLI (`--log` overrides it).
 
+When a live session stops, the mapper saves the rover's battery readings for
+the session as `battery.csv` in the run directory. It asks the rover at
+`ROVER_IP` in `config/system.env`. The rover logs every INA226 report (5 a
+second) to `/var/log/rassor/battery/` and keeps it, so a run whose fetch failed
+can be filled in later:
+
+```bash
+.venv/bin/python -m rover_twin.ops.battery runs/<time> --rover-ip 192.168.0.236
+```
+
+`status` is `ERR` when the INA226 did not answer, which usually means a loose
+pin; the rover's forwarder also warns about it in its journal. `bus_mv` is 0
+until the sensor's VBUS is wired to the pack, and `power_w` is estimated until
+then.
+
 ```bash
 ./scripts/rover_twin.sh --replay runs/spin1.scanlog --speed 1
 .venv/bin/python -m rover_twin.mapper.main --replay runs/spin1.scanlog --speed 0
